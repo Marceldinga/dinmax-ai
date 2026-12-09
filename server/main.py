@@ -21,6 +21,20 @@ CELESTRAK_TLE_URLS = (
     "https://www.celestrak.com/NORAD/elements/gp.php"
     "?GROUP=stations&FORMAT=tle",
 )
+TLE_MIRROR_URL = "https://tle.ivanstanojevic.me/api/tle"
+TLE_MIRROR_IDS = (
+    25544,
+    20580,
+    30276,
+    43013,
+    24876,
+    41866,
+    48274,
+    49044,
+    53239,
+    54216,
+    36086,
+)
 HTTP_HEADERS = {"User-Agent": "SkyIntelligence/1.0 (weather and orbital dashboard)"}
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = PROJECT_DIR / "static"
@@ -179,10 +193,28 @@ def _fetch_satellite_positions() -> dict:
             last_error = error
 
     if not response_text:
-        raise HTTPException(
-            status_code=502,
-            detail="CelesTrak's live orbital catalog is temporarily unavailable.",
-        ) from last_error
+        tle_lines: list[str] = []
+        for norad in TLE_MIRROR_IDS:
+            try:
+                response = requests.get(
+                    f"{TLE_MIRROR_URL}/{norad}",
+                    headers=HTTP_HEADERS,
+                    timeout=15,
+                )
+                response.raise_for_status()
+                tle = response.json()
+                name = tle.get("name")
+                line1 = tle.get("line1")
+                line2 = tle.get("line2")
+                if name and line1 and line2:
+                    tle_lines.extend((str(name).strip(), str(line1).strip(), str(line2).strip()))
+            except (requests.RequestException, ValueError):
+                continue
+        response_text = "\n".join(tle_lines)
+
+    if not response_text:
+        detail = "CelesTrak and the TLE mirror are temporarily unavailable."
+        raise HTTPException(status_code=502, detail=detail) from last_error
 
     lines = response_text.splitlines()
     now = _timescale.now()
