@@ -1,3 +1,7 @@
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -5,13 +9,17 @@ import requests
 from fastapi import HTTPException
 
 from server.main import (
-    ChatMessage,
     ChatRequest,
+    QuestionObservation,
+    _classify_question,
     _fetch_satellite_positions,
+    _record_question_intent,
     _request_json,
     _weather_description,
     chat,
+    observe_question,
     places,
+    question_trends,
     weather,
 )
 
@@ -74,69 +82,184 @@ class SatelliteCatalogTests(unittest.TestCase):
 
 
 class AssistantApiTests(unittest.TestCase):
-    @patch("server.main.OPENAI_API_KEY", "unit-test-key")
-    @patch("server.main.requests.post")
-    def test_chat_uses_high_reasoning_and_returns_model_text(self, post):
-        response = Mock()
-        response.json.return_value = {
-            "output": [
-                {
-                    "type": "message",
-                    "content": [
-                        {"type": "output_text", "text": "A reasoned answer."}
-                    ],
-                }
-            ]
+    @patch("server.main.weather")
+    def test_local_chat_uses_live_weather_without_external_model(self, live_weather):
+        live_weather.return_value = {
+            "location": {
+                "name": "Yaounde",
+                "admin1": "Centre",
+                "country": "Cameroon",
+            },
+            "current": {
+                "description": "Light rain",
+                "temperature_2m": 22.4,
+                "apparent_temperature": 23,
+                "relative_humidity_2m": 80,
+                "wind_speed_10m": 5,
+                "time": "2026-12-09T08:00",
+            },
+            "units": {"temperature": "°C", "wind_speed": "km/h"},
+            "daily": {
+                "time": ["2026-12-09"],
+                "descriptions": ["Light rain"],
+                "temperature_2m_max": [25],
+                "temperature_2m_min": [19],
+            },
         }
-        post.return_value = response
 
         result = chat(
             ChatRequest(
-                messages=[ChatMessage(role="user", content="Explain an orbit.")],
-                context='{"catalog_count":17495}',
+                messages=[
+                    {"role": "user", "content": "What is the weather in Yaounde?"}
+                ]
             )
         )
 
-        self.assertEqual(result, {"reply": "A reasoned answer."})
-        request = post.call_args
-        self.assertEqual(request.args[0], "https://api.openai.com/v1/responses")
-        self.assertEqual(request.kwargs["headers"]["Authorization"], "Bearer unit-test-key")
-        self.assertEqual(request.kwargs["json"]["model"], "gpt-6.2-sol")
-        self.assertEqual(request.kwargs["json"]["reasoning"], {"effort": "high"})
-        self.assertFalse(request.kwargs["json"]["store"])
-        self.assertIn("17495", request.kwargs["json"]["input"][0]["content"])
+        self.assertIn("Yaounde", result["reply"])
+        self.assertIn("22.4 °C", result["reply"])
+        self.assertIn("Light rain", result["reply"])
+        live_weather.assert_called_once_with("Yaounde")
 
-    @patch("server.main.OPENAI_API_KEY", None)
-    def test_chat_reports_missing_provider_key(self):
-        with self.assertRaises(HTTPException) as raised:
-            chat(
-                ChatRequest(
-                    messages=[ChatMessage(role="user", content="Explain an orbit.")]
-                )
+    @patch("server.main.satellite_positions")
+    def test_local_chat_searches_the_full_live_catalog(self, live_catalog):
+        live_catalog.return_value = {
+            "count": 1,
+            "updated_at_utc": "2026-12-09T00:00:00Z",
+            "satellites": [
+                {
+                    "name": "ISS (ZARYA)",
+                    "norad": 25544,
+                    "latitude": 12.5,
+                    "longitude": -70.2,
+                    "altitude_km": 418,
+                    "speed_kmh": 27600,
+                }
+            ],
+        }
+
+        result = chat(
+            ChatRequest(
+                messages=[{"role": "user", "content": "Where is the ISS?"}],
+                context='{"catalog_count":1}',
             )
-
-        self.assertEqual(raised.exception.status_code, 503)
-        self.assertIn("OPENAI_API_KEY", raised.exception.detail)
-
-    @patch("server.main.OPENAI_API_KEY", "unit-test-key")
-    @patch("server.main.requests.post")
-    def test_chat_reports_provider_quota_errors(self, post):
-        error_response = Mock(status_code=429)
-        response = Mock()
-        response.raise_for_status.side_effect = requests.HTTPError(
-            response=error_response
         )
-        post.return_value = response
 
+        self.assertIn("ISS (ZARYA)", result["reply"])
+        self.assertIn("NORAD 25544", result["reply"])
+        self.assertIn("12.5°", result["reply"])
+        live_catalog.assert_called_once()
+
+    @patch("server.main.places")
+    def test_local_chat_converts_city_time_without_external_model(self, place_search):
+        place_search.return_value = {
+            "results": [
+                {
+                    "name": "Yaounde",
+                    "country": "Cameroon",
+                    "timezone": "Africa/Douala",
+                }
+            ]
+        }
+
+        result = chat(
+            ChatRequest(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": "What time is it in Yaounde, Cameroon?",
+                    }
+                ]
+            )
+        )
+
+        self.assertIn("Yaounde, Cameroon", result["reply"])
+        self.assertIn("Africa/Douala", result["reply"])
+        place_search.assert_called_once_with("Yaounde, Cameroon")
+
+    def test_question_memory_persists_only_aggregate_categories(self):
+        question = "What is the weather in Yaounde, Cameroon?"
+        with tempfile.TemporaryDirectory() as directory:
+            memory_path = Path(directory) / "memory.sqlite3"
+            with patch("server.main.ASSISTANT_MEMORY_PATH", memory_path):
+                first = observe_question(QuestionObservation(question=question))
+                observe_question(QuestionObservation(question="Weather in Tokyo?"))
+
+                with closing(sqlite3.connect(memory_path)) as connection:
+                    rows = connection.execute(
+                        "SELECT intent, count FROM assistant_intent_counts"
+                    ).fetchall()
+
+                stored_bytes = memory_path.read_bytes()
+
+        self.assertEqual(first["intent"], "weather")
+        self.assertEqual(rows, [("weather", 2)])
+        self.assertNotIn(question.encode(), stored_bytes)
+
+    def test_trends_sort_anonymous_topic_counts_into_prompts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            memory_path = Path(directory) / "memory.sqlite3"
+            with patch("server.main.ASSISTANT_MEMORY_PATH", memory_path):
+                _record_question_intent("weather")
+                _record_question_intent("weather")
+                _record_question_intent("city_time")
+
+                result = question_trends()
+
+        self.assertEqual(result["topics"][0]["intent"], "weather")
+        self.assertEqual(result["topics"][0]["count"], 2)
+        self.assertEqual(result["suggestions"][0], "What is the weather in Tokyo, Japan?")
+        self.assertIn("question text is not stored", result["retention"])
+
+    def test_trending_prompt_reads_aggregate_memory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            memory_path = Path(directory) / "memory.sqlite3"
+            with patch("server.main.ASSISTANT_MEMORY_PATH", memory_path):
+                _record_question_intent("satellite_lookup")
+                _record_question_intent("satellite_lookup")
+
+                result = chat(
+                    ChatRequest(
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": "What topics are people asking about?",
+                            }
+                        ]
+                    )
+                )
+
+        self.assertIn("Satellite lookup (2)", result["reply"])
+        self.assertEqual(
+            _classify_question("What topics are people asking about?"),
+            "question_trends",
+        )
+
+    def test_selected_demo_data_is_not_claimed_as_live(self):
+        result = chat(
+            ChatRequest(
+                messages=[
+                    {"role": "user", "content": "Tell me about this satellite"}
+                ],
+                context=(
+                    '{"catalog_status":"demo data only",'
+                    '"selected_object":{"name":"ISS (ZARYA)","norad":25544}}'
+                ),
+            )
+        )
+
+        self.assertIn("currently demo data", result["reply"])
+        self.assertIn("live position is not available", result["reply"])
+
+    def test_local_chat_rejects_malformed_context(self):
         with self.assertRaises(HTTPException) as raised:
             chat(
                 ChatRequest(
-                    messages=[ChatMessage(role="user", content="Explain an orbit.")]
+                    messages=[{"role": "user", "content": "Where is the ISS?"}],
+                    context="not JSON",
                 )
             )
 
-        self.assertEqual(raised.exception.status_code, 503)
-        self.assertIn("quota", raised.exception.detail)
+        self.assertEqual(raised.exception.status_code, 422)
 
 
 class WeatherApiTests(unittest.TestCase):

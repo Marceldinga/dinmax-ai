@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 
@@ -261,6 +262,13 @@ class _DashboardPageState extends State<DashboardPage>
   bool loadingWeather = false;
   String? weatherError;
   Map<String, dynamic>? weatherData;
+  String? assistantMemoryError;
+  List<String> assistantPrompts = const [
+    'What is the weather in Tokyo, Japan?',
+    'What time is it in Tokyo?',
+    'Tell me about the ISS',
+    'How many satellites are tracked?',
+  ];
 
   List<Satellite> satellites = const [
     Satellite(
@@ -333,6 +341,7 @@ class _DashboardPageState extends State<DashboardPage>
       duration: const Duration(seconds: 36),
     )..repeat();
     _loadLiveCatalog();
+    _loadAssistantPrompts();
   }
 
   Future<void> _loadLiveCatalog() async {
@@ -435,6 +444,7 @@ class _DashboardPageState extends State<DashboardPage>
   Future<void> sendMessage([String? prompt]) async {
     final text = (prompt ?? chatController.text).trim();
     if (text.isEmpty || chatResponding) return;
+    unawaited(_recordQuestionObservation(text));
 
     final weatherCity = _weatherCityInQuestion(text);
     if (weatherCity != null) {
@@ -538,7 +548,7 @@ class _DashboardPageState extends State<DashboardPage>
     final responseIndex = messages.length - 1;
     chatController.clear();
     try {
-      final answer = await _requestAssistantReply(conversation);
+      final answer = await _requestLocalAssistantReply(conversation);
       if (mounted) {
         setState(() => messages[responseIndex]['text'] = answer);
       }
@@ -546,7 +556,7 @@ class _DashboardPageState extends State<DashboardPage>
       if (mounted) {
         setState(() {
           messages[responseIndex]['text'] =
-              'I could not get an AI reply. $error';
+              'I could not get a local assistant reply. $error';
         });
       }
     } finally {
@@ -634,7 +644,54 @@ class _DashboardPageState extends State<DashboardPage>
     return decoded;
   }
 
-  Future<String> _requestAssistantReply(
+  Future<void> _recordQuestionObservation(String question) async {
+    try {
+      final response = await http
+          .post(
+            _apiUri('/api/chat/observe'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({'question': question}),
+          )
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode != 200) {
+        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+        throw Exception(
+          decoded['detail']?.toString() ?? 'Question memory service error.',
+        );
+      }
+      if (mounted) setState(() => assistantMemoryError = null);
+      unawaited(_loadAssistantPrompts());
+    } catch (error) {
+      if (mounted) {
+        setState(() => assistantMemoryError = error.toString());
+      }
+    }
+  }
+
+  Future<void> _loadAssistantPrompts() async {
+    try {
+      final response = await http
+          .get(_apiUri('/api/chat/trends'))
+          .timeout(const Duration(seconds: 8));
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode != 200) {
+        throw Exception(
+          decoded['detail']?.toString() ?? 'Question memory service error.',
+        );
+      }
+      final suggestions = (decoded['suggestions'] as List<dynamic>? ?? const [])
+          .whereType<String>()
+          .take(4)
+          .toList();
+      if (mounted && suggestions.isNotEmpty) {
+        setState(() => assistantPrompts = suggestions);
+      }
+    } catch (error) {
+      if (mounted) setState(() => assistantMemoryError = error.toString());
+    }
+  }
+
+  Future<String> _requestLocalAssistantReply(
     List<Map<String, String>> conversation,
   ) async {
     final selected = satellites[selectedIndex];
@@ -663,7 +720,7 @@ class _DashboardPageState extends State<DashboardPage>
           headers: const {'Content-Type': 'application/json'},
           body: jsonEncode({'messages': conversation, 'context': context}),
         )
-        .timeout(const Duration(seconds: 75));
+        .timeout(const Duration(seconds: 180));
     final decoded = jsonDecode(response.body) as Map<String, dynamic>;
     if (response.statusCode != 200) {
       throw Exception(decoded['detail']?.toString() ?? 'AI service error.');
@@ -2119,7 +2176,7 @@ class _DashboardPageState extends State<DashboardPage>
         border: Border.all(color: const Color(0xFF202A3A)),
       ),
       child: Column(
-        mainAxisSize: MainAxisSize.min,
+        mainAxisSize: MainAxisSize.max,
         children: [
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 14, 16, 10),
@@ -2141,59 +2198,78 @@ class _DashboardPageState extends State<DashboardPage>
                   ],
                 ),
                 SizedBox(height: 4),
-                Text(
-                  'AI reasoning with live weather and orbital data',
-                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                Tooltip(
+                  message:
+                      'Local retrieval uses live data. Only anonymous question-topic counts are retained; chat text is never stored.',
+                  child: Text(
+                    'Local data retrieval · anonymous topic counts only',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                  ),
                 ),
               ],
             ),
           ),
+          if (assistantMemoryError != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Tooltip(
+                message: assistantMemoryError!,
+                child: const Text(
+                  'Question memory unavailable; chat still works.',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Color(0xFFFF8A8A), fontSize: 11),
+                ),
+              ),
+            ),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Row(
               children: [
-                _promptChip('What is the weather in Tokyo, Japan?'),
-                _promptChip('What time is it in Tokyo?'),
-                _promptChip('Tell me about the ISS'),
-                _promptChip('How many satellites are tracked?'),
+                for (final prompt in assistantPrompts) _promptChip(prompt),
+                _promptChip('What topics are people asking about?'),
               ],
             ),
           ),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 160),
-            child: ListView.builder(
-              shrinkWrap: true,
-              reverse: true,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              itemCount: messages.length,
-              itemBuilder: (_, index) {
-                final message = messages[messages.length - 1 - index];
-                final isUser = message['role'] == 'user';
-                return Align(
-                  alignment: isUser
-                      ? Alignment.centerRight
-                      : Alignment.centerLeft,
-                  child: Container(
-                    margin: const EdgeInsets.only(bottom: 8),
-                    constraints: const BoxConstraints(maxWidth: 620),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
+          Flexible(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 160),
+              child: ListView.builder(
+                shrinkWrap: true,
+                reverse: true,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                itemCount: messages.length,
+                itemBuilder: (_, index) {
+                  final message = messages[messages.length - 1 - index];
+                  final isUser = message['role'] == 'user';
+                  return Align(
+                    alignment: isUser
+                        ? Alignment.centerRight
+                        : Alignment.centerLeft,
+                    child: Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      constraints: const BoxConstraints(maxWidth: 620),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isUser
+                            ? const Color(0xFF246B8E)
+                            : const Color(0xFF151F31),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        message['text']!,
+                        style: const TextStyle(fontSize: 13),
+                      ),
                     ),
-                    decoration: BoxDecoration(
-                      color: isUser
-                          ? const Color(0xFF246B8E)
-                          : const Color(0xFF151F31),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      message['text']!,
-                      style: const TextStyle(fontSize: 13),
-                    ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
           Padding(
