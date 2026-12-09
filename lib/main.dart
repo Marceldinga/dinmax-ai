@@ -202,9 +202,11 @@ class _DashboardPageState extends State<DashboardPage>
 
   bool loadingLiveData = false;
   bool liveCatalogAvailable = false;
+  bool catalogComplete = false;
   String dataStatus = 'Demo catalog';
   String? dataError;
   String? satelliteUpdatedAt;
+  int visibleSatelliteLimit = 100;
   final TextEditingController weatherCityController = TextEditingController();
   bool loadingWeather = false;
   String? weatherError;
@@ -288,7 +290,7 @@ class _DashboardPageState extends State<DashboardPage>
     try {
       final response = await http
           .get(_apiUri('/api/satellites'))
-          .timeout(const Duration(seconds: 12));
+          .timeout(const Duration(seconds: 180));
 
       if (response.statusCode != 200) {
         throw Exception('Satellite service returned ${response.statusCode}.');
@@ -333,13 +335,17 @@ class _DashboardPageState extends State<DashboardPage>
       setState(() {
         satellites = live;
         liveCatalogAvailable = true;
+        catalogComplete = decoded['complete'] as bool? ?? false;
         selectedIndex = live.indexWhere(
           (satellite) => satellite.norad == 25544,
         );
         if (selectedIndex < 0) selectedIndex = 0;
-        dataStatus = 'Live positions · ${live.length} satellites';
+        dataStatus = catalogComplete
+            ? 'Live catalog · ${live.length} objects'
+            : 'Partial catalog · ${live.length} objects';
         satelliteUpdatedAt = decoded['updated_at_utc'] as String?;
-        dataError = null;
+        dataError = decoded['warning'] as String?;
+        visibleSatelliteLimit = 100;
       });
     } catch (error) {
       if (!mounted) return;
@@ -355,10 +361,25 @@ class _DashboardPageState extends State<DashboardPage>
   }
 
   List<Satellite> get filtered {
-    if (altitudeFilter == 'All') return satellites;
-    return satellites
-        .where((satellite) => satellite.category == altitudeFilter)
-        .toList();
+    const globePointLimit = 1500;
+    final candidates = altitudeFilter == 'All'
+        ? satellites
+        : satellites
+              .where((satellite) => satellite.category == altitudeFilter)
+              .toList();
+    if (candidates.length <= globePointLimit) return candidates;
+
+    final stride = (candidates.length / globePointLimit).ceil();
+    final points = <Satellite>[
+      for (var index = 0; index < candidates.length; index += stride)
+        candidates[index],
+    ];
+    final selected = satellites[selectedIndex];
+    if (!points.any((satellite) => satellite.norad == selected.norad) &&
+        (altitudeFilter == 'All' || selected.category == altitudeFilter)) {
+      points.add(selected);
+    }
+    return points;
   }
 
   Future<void> sendMessage([String? prompt]) async {
@@ -1288,6 +1309,7 @@ class _DashboardPageState extends State<DashboardPage>
   }
 
   Widget _buildGlobeCard() {
+    final globePoints = filtered;
     return Container(
       decoration: BoxDecoration(
         color: const Color(0xFF0B1120),
@@ -1307,8 +1329,8 @@ class _DashboardPageState extends State<DashboardPage>
                 animation: globeRotation,
                 builder: (context, child) => CustomPaint(
                   painter: GlobePainter(
-                    satellites: filtered,
-                    selectedIndex: selectedIndex,
+                    satellites: globePoints,
+                    selectedNorad: satellites[selectedIndex].norad,
                     rotation: globeRotation.value * 2 * pi + dragRotation,
                   ),
                 ),
@@ -1335,6 +1357,15 @@ class _DashboardPageState extends State<DashboardPage>
                     style: const TextStyle(
                       fontSize: 18,
                       fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Showing ${globePoints.length} sampled positions of '
+                    '${satellites.length} objects',
+                    style: const TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontSize: 11,
                     ),
                   ),
                 ],
@@ -1415,18 +1446,28 @@ class _DashboardPageState extends State<DashboardPage>
 
   Widget _buildSatelliteDirectory() {
     final query = satelliteQuery.trim().toLowerCase();
-    final matches = satellites.indexed.where((entry) {
-      final satellite = entry.$2;
-      return satellite.name.toLowerCase().contains(query) ||
-          satellite.norad.toString().contains(query);
-    }).toList();
+    final matches = <(int, Satellite)>[];
+    var matchCount = 0;
+    for (var index = 0; index < satellites.length; index++) {
+      final satellite = satellites[index];
+      if (satellite.name.toLowerCase().contains(query) ||
+          satellite.norad.toString().contains(query)) {
+        matchCount++;
+        if (matches.length < visibleSatelliteLimit) {
+          matches.add((index, satellite));
+        }
+      }
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         TextField(
           key: const Key('satellite-search'),
-          onChanged: (value) => setState(() => satelliteQuery = value),
+          onChanged: (value) => setState(() {
+            satelliteQuery = value;
+            visibleSatelliteLimit = 100;
+          }),
           decoration: InputDecoration(
             hintText: 'Search name or NORAD ID',
             prefixIcon: const Icon(Icons.search),
@@ -1437,7 +1478,7 @@ class _DashboardPageState extends State<DashboardPage>
         ),
         const SizedBox(height: 12),
         Text(
-          '${matches.length} satellites in the loaded catalog',
+          '$matchCount objects in the loaded catalog',
           style: const TextStyle(color: Color(0xFF94A3B8)),
         ),
         const SizedBox(height: 10),
@@ -1460,6 +1501,17 @@ class _DashboardPageState extends State<DashboardPage>
                 }),
               ),
             ),
+        if (matches.length < matchCount)
+          Center(
+            child: OutlinedButton(
+              onPressed: () => setState(() {
+                visibleSatelliteLimit += 100;
+              }),
+              child: Text(
+                'Load more (${matchCount - matches.length} remaining)',
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -1910,12 +1962,12 @@ class _DashboardPageState extends State<DashboardPage>
 
 class GlobePainter extends CustomPainter {
   final List<Satellite> satellites;
-  final int selectedIndex;
+  final int selectedNorad;
   final double rotation;
 
   GlobePainter({
     required this.satellites,
-    required this.selectedIndex,
+    required this.selectedNorad,
     required this.rotation,
   });
 
@@ -2002,6 +2054,7 @@ class GlobePainter extends CustomPainter {
 
     for (var i = 0; i < satellites.length; i++) {
       final satellite = satellites[i];
+      final isSelected = satellite.norad == selectedNorad;
       final latitude = satellite.latitude * pi / 180;
       final longitude = satellite.longitude * pi / 180 + rotation;
       final orbitRadius =
@@ -2013,20 +2066,15 @@ class GlobePainter extends CustomPainter {
 
       canvas.drawCircle(
         point,
-        i == selectedIndex % satellites.length ? 7 : 4,
+        isSelected ? 7 : 4,
         Paint()
-          ..color = i == selectedIndex % satellites.length
-              ? const Color(0xFFFFD166)
-              : satellite.color
+          ..color = isSelected ? const Color(0xFFFFD166) : satellite.color
           ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
       );
       canvas.drawCircle(
         point,
-        i == selectedIndex % satellites.length ? 4 : 2.3,
-        Paint()
-          ..color = i == selectedIndex % satellites.length
-              ? const Color(0xFFFFD166)
-              : satellite.color,
+        isSelected ? 4 : 2.3,
+        Paint()..color = isSelected ? const Color(0xFFFFD166) : satellite.color,
       );
     }
 
@@ -2048,6 +2096,6 @@ class GlobePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant GlobePainter oldDelegate) =>
       oldDelegate.satellites != satellites ||
-      oldDelegate.selectedIndex != selectedIndex ||
+      oldDelegate.selectedNorad != selectedNorad ||
       oldDelegate.rotation != rotation;
 }

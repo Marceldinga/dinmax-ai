@@ -5,11 +5,13 @@ Cross-platform Flutter satellite dashboard with a Railway-hosted FastAPI backend
 ## Live features
 
 - Current weather and a three-day forecast for cities worldwide, using Open-Meteo.
-- Live satellite positions propagated from CelesTrak TLEs with Skyfield.
+- Live positions propagated with Skyfield from CelesTrak's active, analyst, and station orbital-element groups, including cataloged debris where elements are available.
 - Assistant chat that can fetch weather for a named city and answer satellite catalog questions.
 - Current clock and searchable worldwide time zones.
 
 The assistant is catalog/weather-grounded, not a general generative AI model. The weather and satellite providers are public services and can impose availability or usage limits.
+
+The globe plots a sample of up to 1,500 objects so rotation remains smooth; the satellite directory searches the complete loaded catalog. The catalog count is not the same as the number of objects in the historical satellite catalog: only objects with usable published orbital elements can be propagated to a current position. CelesTrak refreshes group data on its own schedule, so this service caches the catalog for up to two hours.
 
 ## Run locally
 

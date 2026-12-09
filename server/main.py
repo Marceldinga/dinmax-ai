@@ -14,27 +14,8 @@ from skyfield.api import EarthSatellite, load, wgs84
 
 OPEN_METEO_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
-CELESTRAK_TLE_URLS = (
-    "https://celestrak.org/NORAD/elements/gp.php"
-    "?GROUP=stations&FORMAT=tle",
-    "https://celestrak.org/NORAD/elements/stations.txt",
-    "https://www.celestrak.com/NORAD/elements/gp.php"
-    "?GROUP=stations&FORMAT=tle",
-)
-TLE_MIRROR_URL = "https://tle.ivanstanojevic.me/api/tle"
-TLE_MIRROR_IDS = (
-    25544,
-    20580,
-    30276,
-    43013,
-    24876,
-    41866,
-    48274,
-    49044,
-    53239,
-    54216,
-    36086,
-)
+CELESTRAK_GP_URL = "https://celestrak.org/NORAD/elements/gp.php"
+CELESTRAK_GROUPS = ("active", "analyst", "stations")
 HTTP_HEADERS = {"User-Agent": "SkyIntelligence/1.0 (weather and orbital dashboard)"}
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = PROJECT_DIR / "static"
@@ -180,57 +161,38 @@ def weather(city: str = Query(min_length=2, max_length=120)) -> dict:
 
 
 def _fetch_satellite_positions() -> dict:
-    response_text = ""
-    last_error: requests.RequestException | None = None
-    for url in CELESTRAK_TLE_URLS:
-        try:
-            response = requests.get(url, headers=HTTP_HEADERS, timeout=25)
-            response.raise_for_status()
-            if response.text.strip():
-                response_text = response.text
-                break
-        except requests.RequestException as error:
-            last_error = error
-
-    if not response_text:
-        tle_lines: list[str] = []
-        for norad in TLE_MIRROR_IDS:
-            try:
-                response = requests.get(
-                    f"{TLE_MIRROR_URL}/{norad}",
-                    headers=HTTP_HEADERS,
-                    timeout=15,
-                )
-                response.raise_for_status()
-                tle = response.json()
-                name = tle.get("name")
-                line1 = tle.get("line1")
-                line2 = tle.get("line2")
-                if name and line1 and line2:
-                    tle_lines.extend((str(name).strip(), str(line1).strip(), str(line2).strip()))
-            except (requests.RequestException, ValueError):
-                continue
-        response_text = "\n".join(tle_lines)
-
-    if not response_text:
-        detail = "CelesTrak and the TLE mirror are temporarily unavailable."
-        raise HTTPException(status_code=502, detail=detail) from last_error
-
-    lines = response_text.splitlines()
-    now = _timescale.now()
     satellites: dict[int, EarthSatellite] = {}
-
-    for index in range(len(lines) - 2):
-        name = lines[index].strip()
-        line1 = lines[index + 1].strip()
-        line2 = lines[index + 2].strip()
-        if not line1.startswith("1 ") or not line2.startswith("2 "):
-            continue
+    loaded_groups: list[str] = []
+    failed_groups: list[str] = []
+    for group in CELESTRAK_GROUPS:
         try:
-            satellite = EarthSatellite(line1, line2, name, _timescale)
-            satellites[satellite.model.satnum] = satellite
-        except (ValueError, TypeError):
-            continue
+            response = requests.get(
+                CELESTRAK_GP_URL,
+                params={"GROUP": group, "FORMAT": "JSON"},
+                headers=HTTP_HEADERS,
+                timeout=90,
+            )
+            response.raise_for_status()
+            elements = response.json()
+            if not isinstance(elements, list):
+                raise ValueError(f"CelesTrak returned invalid {group} data.")
+            loaded_groups.append(group)
+            for element in elements:
+                try:
+                    satellite = EarthSatellite.from_omm(_timescale, element)
+                    satellites[satellite.model.satnum] = satellite
+                except (ArithmeticError, KeyError, TypeError, ValueError):
+                    continue
+        except (requests.RequestException, ValueError):
+            failed_groups.append(group)
+
+    if not satellites:
+        raise HTTPException(
+            status_code=502,
+            detail="CelesTrak's live orbital catalog is temporarily unavailable.",
+        )
+
+    now = _timescale.now()
 
     records = []
     failed = 0
@@ -279,6 +241,14 @@ def _fetch_satellite_positions() -> dict:
         "updated_at_utc": now.utc_iso(),
         "count": len(records),
         "failed": failed,
+        "catalog_groups": loaded_groups,
+        "complete": len(loaded_groups) == len(CELESTRAK_GROUPS),
+        "warning": (
+            f"Could not load catalog groups: {', '.join(failed_groups)}. "
+            f"Showing available groups: {', '.join(loaded_groups)}."
+            if failed_groups
+            else None
+        ),
         "satellites": records,
     }
 
@@ -288,7 +258,7 @@ def satellite_positions() -> dict:
     global _satellite_cache
     with _satellite_lock:
         now = time.monotonic()
-        if _satellite_cache and now - _satellite_cache[0] < 60:
+        if _satellite_cache and now - _satellite_cache[0] < 7200:
             return _satellite_cache[1]
         result = _fetch_satellite_positions()
         _satellite_cache = (now, result)
