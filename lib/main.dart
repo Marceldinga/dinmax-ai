@@ -226,6 +226,18 @@ class Satellite {
   });
 }
 
+bool satelliteNameMatchesQuestion(String satelliteName, String question) {
+  final normalizedQuestion = question.toLowerCase();
+  final genericTerms = {'sat', 'satellite', 'satellites', 'space', 'object'};
+  final nameTerms = RegExp(r'[a-z0-9]+')
+      .allMatches(satelliteName.toLowerCase())
+      .map((match) => match.group(0)!)
+      .where((term) => term.length >= 3 && !genericTerms.contains(term));
+  return nameTerms.any(
+    (term) => RegExp('\\b${RegExp.escape(term)}\\b').hasMatch(normalizedQuestion),
+  );
+}
+
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key});
 
@@ -1513,12 +1525,7 @@ class _DashboardPageState extends State<DashboardPage>
       mentionedSatellite = satellites[selectedIndex];
     } else {
       for (final satellite in satellites) {
-        if (normalized.contains(satellite.name.toLowerCase()) ||
-            satellite.name
-                .toLowerCase()
-                .split(RegExp(r'[^a-z0-9]+'))
-                .where((word) => word.length > 2)
-                .any(normalized.contains) ||
+        if (satelliteNameMatchesQuestion(satellite.name, normalized) ||
             RegExp('\\b${satellite.norad}\\b').hasMatch(normalized)) {
           mentionedSatellite = satellite;
           break;

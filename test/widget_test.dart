@@ -145,4 +145,21 @@ void main() {
       isNull,
     );
   });
+
+  test('generic satellite questions do not match SAT in satellite names', () {
+    expect(
+      satelliteNameMatchesQuestion(
+        'HELLAS-SAT 2',
+        'Explain how satellites stay in orbit.',
+      ),
+      isFalse,
+    );
+    expect(
+      satelliteNameMatchesQuestion(
+        'HELLAS-SAT 2',
+        'Where is HELLAS-SAT 2?',
+      ),
+      isTrue,
+    );
+  });
 }
