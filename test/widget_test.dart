@@ -1,0 +1,87 @@
+// This is a basic Flutter widget test.
+//
+// To perform an interaction with a widget in your test, use the WidgetTester
+// utility in the flutter_test package. For example, you can send tap and scroll
+// gestures. You can also use WidgetTester to find child widgets in the widget
+// tree, read text, and verify that the values of widget properties are correct.
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:sky_intelligence/main.dart';
+
+void main() {
+  testWidgets('Sky Intelligence dashboard renders', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const SkyIntelligenceApp());
+    await tester.pump();
+
+    expect(find.text('Orbital Command Center'), findsOneWidget);
+    expect(find.text('Sky Assistant'), findsOneWidget);
+    expect(find.text('Tracked'), findsOneWidget);
+    expect(find.textContaining('Device local time'), findsOneWidget);
+
+    await tester.tap(find.text('Satellites').first);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Satellite directory'), findsOneWidget);
+    expect(find.byKey(const Key('satellite-search')), findsOneWidget);
+
+    await tester.tap(find.text('World clock').first);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('World clock'), findsNWidgets(2));
+    final citySearch = find.byKey(const Key('world-timezone-search'));
+    await tester.enterText(citySearch, 'Tokyo');
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.text('Tokyo · Asia/Tokyo'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('Tokyo'), findsWidgets);
+
+    await tester.tap(find.text('Assistant').first);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Sky Assistant'), findsNWidgets(2));
+    await tester.enterText(
+      find.byKey(const Key('assistant-chat-input')),
+      'What time is it in Tokyo?',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('It is '), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('assistant-chat-input')),
+      'Where is the ISS?',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('latitude'), findsOneWidget);
+
+    await tester.tap(find.text('Live globe').first);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Live orbital globe'), findsOneWidget);
+  });
+
+  testWidgets('World clock is reachable on a phone-sized screen', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const SkyIntelligenceApp());
+    await tester.pump(const Duration(milliseconds: 100));
+
+    await tester.tap(find.text('World'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('World clock'), findsOneWidget);
+    expect(find.byKey(const Key('world-timezone-search')), findsOneWidget);
+    await tester.tap(find.text('Weather'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Worldwide weather'), findsOneWidget);
+    expect(find.byKey(const Key('weather-city-search')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}

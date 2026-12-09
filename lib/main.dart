@@ -1,0 +1,2053 @@
+import 'dart:math';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:timezone/data/latest.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
+
+void main() {
+  runApp(const SkyIntelligenceApp());
+}
+
+const String _apiBaseUrl = String.fromEnvironment('API_BASE_URL');
+
+Uri _apiUri(String path, [Map<String, String>? query]) {
+  final base = _apiBaseUrl.isEmpty ? Uri.base : Uri.parse(_apiBaseUrl);
+  return base.resolve(path).replace(queryParameters: query);
+}
+
+class TimeZoneChoice {
+  final String id;
+
+  const TimeZoneChoice(this.id);
+
+  String get label =>
+      '${id.split('/').last.replaceAll('_', ' ')} · ${id.replaceAll('_', ' ')}';
+}
+
+final List<TimeZoneChoice> timeZoneChoices = _loadTimeZoneChoices();
+
+List<TimeZoneChoice> _loadTimeZoneChoices() {
+  tzdata.initializeTimeZones();
+  final choices = tz.timeZoneDatabase.locations.keys
+      .where((id) => !id.startsWith('Etc/') && !id.startsWith('SystemV/'))
+      .map(TimeZoneChoice.new)
+      .toList();
+  choices.sort((a, b) => a.label.compareTo(b.label));
+  return choices;
+}
+
+class WorldClock extends StatefulWidget {
+  final String? timeZoneId;
+
+  const WorldClock({super.key, required this.timeZoneId});
+
+  @override
+  State<WorldClock> createState() => _WorldClockState();
+}
+
+class _WorldClockState extends State<WorldClock> {
+  late final Stream<DateTime> _ticks;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticks = Stream<DateTime>.periodic(
+      const Duration(seconds: 1),
+      (_) => DateTime.now(),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<DateTime>(
+      stream: _ticks,
+      initialData: DateTime.now(),
+      builder: (context, snapshot) {
+        final now = _timeForZone(widget.timeZoneId);
+        final time =
+            '${_twoDigits(now.hour)}:${_twoDigits(now.minute)}:${_twoDigits(now.second)}';
+        final date =
+            '${_weekday(now.weekday)}, ${_month(now.month)} ${now.day}';
+        final zoneLabel = widget.timeZoneId == null
+            ? 'Device local time'
+            : TimeZoneChoice(widget.timeZoneId!).label;
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            color: const Color(0xFF101827),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: const Color(0xFF26364D)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.max,
+            children: [
+              const Icon(Icons.schedule, color: Color(0xFF64D8FF), size: 17),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '$zoneLabel  ·  $time  ·  $date',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFD8E1ED),
+                    fontSize: 12,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  static DateTime _timeForZone(String? id) {
+    if (id == null) return DateTime.now();
+    return tz.TZDateTime.from(DateTime.now().toUtc(), tz.getLocation(id));
+  }
+
+  static String _twoDigits(int value) => value.toString().padLeft(2, '0');
+
+  static String _weekday(int weekday) =>
+      const ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][weekday - 1];
+
+  static String _month(int month) => const [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ][month - 1];
+}
+
+class SkyIntelligenceApp extends StatelessWidget {
+  const SkyIntelligenceApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'Sky Intelligence',
+      theme: ThemeData(
+        brightness: Brightness.dark,
+        scaffoldBackgroundColor: const Color(0xFF070B14),
+        fontFamily: 'sans-serif',
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFF64D8FF),
+          secondary: Color(0xFF8B5CF6),
+          surface: Color(0xFF101827),
+        ),
+      ),
+      home: const DashboardPage(),
+    );
+  }
+}
+
+class Satellite {
+  final String name;
+  final int norad;
+  final double latitude;
+  final double longitude;
+  final double altitude;
+  final double speed;
+  final String category;
+  final Color color;
+
+  const Satellite({
+    required this.name,
+    required this.norad,
+    required this.latitude,
+    required this.longitude,
+    required this.altitude,
+    required this.speed,
+    required this.category,
+    required this.color,
+  });
+}
+
+class DashboardPage extends StatefulWidget {
+  const DashboardPage({super.key});
+
+  @override
+  State<DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<DashboardPage>
+    with SingleTickerProviderStateMixin {
+  int activePage = 0;
+  int selectedIndex = 0;
+  String altitudeFilter = 'All';
+  String satelliteQuery = '';
+  String? selectedTimeZoneId;
+  late final AnimationController globeRotation;
+  double dragRotation = 0;
+  final TextEditingController chatController = TextEditingController();
+  final List<Map<String, String>> messages = [
+    {
+      'role': 'assistant',
+      'text':
+          'Hello! Ask about satellite catalog data, altitude groups, or current time in a city anywhere in the world.',
+    },
+  ];
+
+  bool loadingLiveData = false;
+  bool liveCatalogAvailable = false;
+  String dataStatus = 'Demo catalog';
+  String? dataError;
+  String? satelliteUpdatedAt;
+  final TextEditingController weatherCityController = TextEditingController();
+  bool loadingWeather = false;
+  String? weatherError;
+  Map<String, dynamic>? weatherData;
+
+  List<Satellite> satellites = const [
+    Satellite(
+      name: 'ISS (ZARYA)',
+      norad: 25544,
+      latitude: 32.5,
+      longitude: -76.4,
+      altitude: 418,
+      speed: 27600,
+      category: 'Low',
+      color: Color(0xFF39D2F8),
+    ),
+    Satellite(
+      name: 'Hubble Space Telescope',
+      norad: 20580,
+      latitude: 18.2,
+      longitude: -105.1,
+      altitude: 535,
+      speed: 27400,
+      category: 'Low',
+      color: Color(0xFF39D2F8),
+    ),
+    Satellite(
+      name: 'STARLINK-30276',
+      norad: 30276,
+      latitude: 57.1,
+      longitude: -32.8,
+      altitude: 548,
+      speed: 26700,
+      category: 'Low',
+      color: Color(0xFF39D2F8),
+    ),
+    Satellite(
+      name: 'NOAA 20',
+      norad: 43013,
+      latitude: -21.4,
+      longitude: 58.7,
+      altitude: 824,
+      speed: 25600,
+      category: 'Low',
+      color: Color(0xFF39D2F8),
+    ),
+    Satellite(
+      name: 'GPS BIIR-2',
+      norad: 24876,
+      latitude: 12.8,
+      longitude: 108.3,
+      altitude: 20180,
+      speed: 14000,
+      category: 'Medium',
+      color: Color(0xFFFFB84D),
+    ),
+    Satellite(
+      name: 'GOES-16',
+      norad: 41866,
+      latitude: 0.1,
+      longitude: -75.2,
+      altitude: 35786,
+      speed: 11000,
+      category: 'High',
+      color: Color(0xFFFF6677),
+    ),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    globeRotation = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 36),
+    )..repeat();
+    _loadLiveCatalog();
+  }
+
+  Future<void> _loadLiveCatalog() async {
+    setState(() => loadingLiveData = true);
+    try {
+      final response = await http
+          .get(_apiUri('/api/satellites'))
+          .timeout(const Duration(seconds: 12));
+
+      if (response.statusCode != 200) {
+        throw Exception('Satellite service returned ${response.statusCode}.');
+      }
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      final records = decoded['satellites'] as List<dynamic>;
+      final live = <Satellite>[];
+      for (final record in records) {
+        final item = record as Map<String, dynamic>;
+        final norad = item['norad'] as int;
+        final name = item['name'] as String;
+        final latitude = (item['latitude'] as num).toDouble();
+        final longitude = (item['longitude'] as num).toDouble();
+        final altitude = (item['altitude_km'] as num).toDouble();
+        final speed = (item['speed_kmh'] as num).toDouble();
+        final rawCategory = item['category'] as String;
+        final category =
+            '${rawCategory[0]}${rawCategory.substring(1).toLowerCase()}';
+        final color = category == 'Low'
+            ? const Color(0xFF39D2F8)
+            : category == 'Medium'
+            ? const Color(0xFFFFB84D)
+            : const Color(0xFFFF6677);
+        live.add(
+          Satellite(
+            name: name,
+            norad: norad,
+            latitude: latitude,
+            longitude: longitude,
+            altitude: altitude,
+            speed: speed,
+            category: category,
+            color: color,
+          ),
+        );
+      }
+
+      if (live.isEmpty) {
+        throw Exception('Satellite service returned no positions.');
+      }
+      if (!mounted) return;
+      setState(() {
+        satellites = live;
+        liveCatalogAvailable = true;
+        selectedIndex = live.indexWhere(
+          (satellite) => satellite.norad == 25544,
+        );
+        if (selectedIndex < 0) selectedIndex = 0;
+        dataStatus = 'Live positions · ${live.length} satellites';
+        satelliteUpdatedAt = decoded['updated_at_utc'] as String?;
+        dataError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        dataStatus = liveCatalogAvailable
+            ? 'Refresh failed · showing last positions'
+            : 'Live satellite feed unavailable';
+        dataError = error.toString();
+      });
+    } finally {
+      if (mounted) setState(() => loadingLiveData = false);
+    }
+  }
+
+  List<Satellite> get filtered {
+    if (altitudeFilter == 'All') return satellites;
+    return satellites
+        .where((satellite) => satellite.category == altitudeFilter)
+        .toList();
+  }
+
+  Future<void> sendMessage([String? prompt]) async {
+    final text = (prompt ?? chatController.text).trim();
+    if (text.isEmpty) return;
+
+    final weatherCity = _weatherCityInQuestion(text);
+    if (weatherCity != null) {
+      setState(() {
+        messages.add({'role': 'user', 'text': text});
+        messages.add({
+          'role': 'assistant',
+          'text': weatherCity.isEmpty
+              ? 'Which city should I check? Include the country if the name is ambiguous.'
+              : 'Checking the latest forecast for $weatherCity…',
+        });
+      });
+      final responseIndex = messages.length - 1;
+      chatController.clear();
+      if (weatherCity.isEmpty) return;
+
+      try {
+        final result = await _requestWeather(weatherCity);
+        final answer = _weatherAnswer(result);
+        if (mounted) {
+          setState(() => messages[responseIndex]['text'] = answer);
+        }
+      } catch (error) {
+        if (mounted) {
+          setState(() {
+            messages[responseIndex]['text'] =
+                'I could not load weather for $weatherCity. $error';
+          });
+        }
+      }
+      return;
+    }
+
+    setState(() {
+      messages.add({'role': 'user', 'text': text});
+      messages.add({'role': 'assistant', 'text': _answerQuestion(text)});
+    });
+    chatController.clear();
+  }
+
+  String? _weatherCityInQuestion(String question) {
+    final hasWeatherIntent = RegExp(
+      r'\b(weather|forecast|conditions|temperature|rain|wind)\b',
+      caseSensitive: false,
+    ).hasMatch(question);
+    if (!hasWeatherIntent) return null;
+
+    final locationMatch = RegExp(
+      r'\b(?:in|for|at)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(question);
+    if (locationMatch == null) return '';
+
+    var city = locationMatch
+        .group(1)!
+        .trim()
+        .replaceAll(RegExp(r'[?!\.]+$'), '');
+    city = city.replaceFirst(
+      RegExp(
+        r'\s+(today|tonight|tomorrow|right now|currently)$',
+        caseSensitive: false,
+      ),
+      '',
+    );
+    return city.trim();
+  }
+
+  Future<Map<String, dynamic>> _requestWeather(String city) async {
+    final response = await http
+        .get(_apiUri('/api/weather', {'city': city}))
+        .timeout(const Duration(seconds: 20));
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    if (response.statusCode != 200) {
+      throw Exception(
+        decoded['detail']?.toString() ?? 'Weather service error.',
+      );
+    }
+    return decoded;
+  }
+
+  Future<void> _loadWeather([String? city]) async {
+    final query = (city ?? weatherCityController.text).trim();
+    if (query.isEmpty) {
+      setState(() => weatherError = 'Enter a city and country to search.');
+      return;
+    }
+
+    setState(() {
+      loadingWeather = true;
+      weatherError = null;
+    });
+    try {
+      final result = await _requestWeather(query);
+      if (!mounted) return;
+      setState(() {
+        weatherData = result;
+        weatherCityController.text = [
+          result['location']['name'],
+          result['location']['country'],
+        ].whereType<String>().join(', ');
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => weatherError = error.toString());
+    } finally {
+      if (mounted) setState(() => loadingWeather = false);
+    }
+  }
+
+  String _weatherAnswer(Map<String, dynamic> data) {
+    final location = data['location'] as Map<String, dynamic>;
+    final current = data['current'] as Map<String, dynamic>;
+    final units = data['units'] as Map<String, dynamic>;
+    final place = [
+      location['name'],
+      location['admin1'],
+      location['country'],
+    ].whereType<String>().where((part) => part.isNotEmpty).toSet().join(', ');
+    return '$place: ${current['description']}, '
+        '${current['temperature_2m']} ${units['temperature']}; '
+        'feels like ${current['apparent_temperature']} ${units['temperature']}; '
+        'humidity ${current['relative_humidity_2m']}%; '
+        'wind ${current['wind_speed_10m']} ${units['wind_speed']}. '
+        'Updated ${current['time']} local time (Open-Meteo).';
+  }
+
+  Widget _buildWeatherPage() {
+    final weather = weatherData;
+    final current = weather?['current'] as Map<String, dynamic>?;
+    final location = weather?['location'] as Map<String, dynamic>?;
+    final daily = weather?['daily'] as Map<String, dynamic>?;
+    final units = weather?['units'] as Map<String, dynamic>?;
+    final codes = daily?['weather_code'] as List<dynamic>? ?? const [];
+    final descriptions = daily?['descriptions'] as List<dynamic>? ?? const [];
+    final dates = daily?['time'] as List<dynamic>? ?? const [];
+    final highs = daily?['temperature_2m_max'] as List<dynamic>? ?? const [];
+    final lows = daily?['temperature_2m_min'] as List<dynamic>? ?? const [];
+    final rainChance =
+        daily?['precipitation_probability_max'] as List<dynamic>? ?? const [];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _infoPanel(
+          'Search a city anywhere in the world for current conditions and a '
+          'three-day forecast. Weather data is provided by Open-Meteo.',
+          icon: Icons.cloud_outlined,
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('weather-city-search'),
+                controller: weatherCityController,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (_) => _loadWeather(),
+                decoration: InputDecoration(
+                  hintText: 'City and country (for example: Tokyo, Japan)',
+                  prefixIcon: const Icon(Icons.location_city),
+                  filled: true,
+                  fillColor: const Color(0xFF101827),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              onPressed: loadingWeather ? null : () => _loadWeather(),
+              icon: loadingWeather
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.search),
+              label: const Text('Get weather'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final city in [
+              'Tokyo, Japan',
+              'London, United Kingdom',
+              'Nairobi, Kenya',
+              'New York, United States',
+            ])
+              ActionChip(
+                label: Text(city),
+                onPressed: loadingWeather ? null : () => _loadWeather(city),
+              ),
+          ],
+        ),
+        if (loadingWeather) ...[
+          const SizedBox(height: 18),
+          const Center(child: CircularProgressIndicator()),
+        ],
+        if (weatherError != null) ...[
+          const SizedBox(height: 14),
+          _infoPanel(
+            'Weather lookup failed: $weatherError',
+            icon: Icons.error_outline,
+          ),
+        ],
+        if (weather != null && current != null && location != null) ...[
+          const SizedBox(height: 18),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFF12324A), Color(0xFF101827)],
+              ),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFF26364D)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${location['name']}, ${location['country']}',
+                  style: const TextStyle(
+                    fontSize: 21,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                Text(
+                  '${location['timezone']} · Updated ${current['time']} local time',
+                  style: const TextStyle(color: Color(0xFFB9C4D4)),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  children: [
+                    Icon(
+                      _weatherIcon(current['weather_code'] as int?),
+                      size: 44,
+                      color: const Color(0xFF64D8FF),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${current['temperature_2m']} ${units?['temperature']}',
+                            style: const TextStyle(
+                              fontSize: 32,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          Text(
+                            current['description']?.toString() ??
+                                'Current conditions',
+                            style: const TextStyle(color: Color(0xFFB9C4D4)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    _infoChip(
+                      'Feels like',
+                      '${current['apparent_temperature']} ${units?['temperature']}',
+                    ),
+                    _infoChip(
+                      'Humidity',
+                      '${current['relative_humidity_2m']}%',
+                    ),
+                    _infoChip(
+                      'Wind',
+                      '${current['wind_speed_10m']} ${units?['wind_speed']}',
+                    ),
+                    _infoChip(
+                      'Precipitation',
+                      '${current['precipitation']} mm',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          const Text(
+            'Three-day outlook',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 8),
+          for (var index = 0; index < dates.length; index++)
+            Card(
+              color: const Color(0xFF101827),
+              child: ListTile(
+                leading: Icon(
+                  _weatherIcon(
+                    index < codes.length ? codes[index] as int? : null,
+                  ),
+                  color: const Color(0xFF64D8FF),
+                ),
+                title: Text(
+                  '${dates[index]} · ${index < descriptions.length ? descriptions[index] : 'Forecast'}',
+                ),
+                subtitle: Text(
+                  'High ${index < highs.length ? highs[index] : '—'}° · '
+                  'Low ${index < lows.length ? lows[index] : '—'}° · '
+                  'Rain chance ${index < rainChance.length ? rainChance[index] : '—'}%',
+                ),
+              ),
+            ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: Text(
+              'Source: ${weather['source']}',
+              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  IconData _weatherIcon(int? code) {
+    if (code == null) return Icons.cloud_outlined;
+    if (code == 0 || code == 1) return Icons.wb_sunny_outlined;
+    if (code == 45 || code == 48) return Icons.foggy;
+    if (code >= 71 && code <= 86) return Icons.ac_unit;
+    if (code >= 95) return Icons.thunderstorm_outlined;
+    if (code >= 51 && code <= 82) return Icons.umbrella_outlined;
+    return Icons.cloud_outlined;
+  }
+
+  String _answerQuestion(String question) {
+    final normalized = question.toLowerCase();
+    final requestedZone = _timeZoneForQuestion(normalized);
+
+    if (_containsAny(normalized, ['time', 'clock', 'date']) &&
+        (requestedZone != null ||
+            _containsAny(normalized, ['here', 'local', 'now', 'city']))) {
+      final zoneId = requestedZone ?? selectedTimeZoneId;
+      final now = _timeForZone(zoneId);
+      final zoneName = zoneId == null
+          ? 'your device local time'
+          : TimeZoneChoice(zoneId).label;
+      return 'It is ${_formatTime(now)} on ${_formatDate(now)} in $zoneName.';
+    }
+
+    if (RegExp(r'^(hello|hi|hey)\b').hasMatch(normalized)) {
+      return 'Hi! Ask me about a satellite by name or NORAD ID, catalog totals, altitude groups, city time, or why live pass predictions are unavailable.';
+    }
+
+    Satellite? mentionedSatellite;
+    if (_containsAny(normalized, [
+      'selected',
+      'this satellite',
+      'its details',
+    ])) {
+      mentionedSatellite = satellites[selectedIndex];
+    } else {
+      for (final satellite in satellites) {
+        if (normalized.contains(satellite.name.toLowerCase()) ||
+            satellite.name
+                .toLowerCase()
+                .split(RegExp(r'[^a-z0-9]+'))
+                .where((word) => word.length > 2)
+                .any(normalized.contains) ||
+            RegExp('\\b${satellite.norad}\\b').hasMatch(normalized)) {
+          mentionedSatellite = satellite;
+          break;
+        }
+      }
+    }
+
+    if (mentionedSatellite != null &&
+        _containsAny(normalized, [
+          'where',
+          'position',
+          'location',
+          'coordinates',
+        ])) {
+      if (!liveCatalogAvailable) {
+        return 'A live position is not available right now. The demo '
+            'coordinates for ${mentionedSatellite.name} (NORAD '
+            '${mentionedSatellite.norad}) are '
+            '${mentionedSatellite.latitude.toStringAsFixed(2)}° latitude, '
+            '${mentionedSatellite.longitude.toStringAsFixed(2)}° longitude; '
+            'these are not current measurements.';
+      }
+      return 'The latest propagated position for ${mentionedSatellite.name} '
+          '(NORAD ${mentionedSatellite.norad}) is '
+          '${mentionedSatellite.latitude.toStringAsFixed(2)}° latitude, '
+          '${mentionedSatellite.longitude.toStringAsFixed(2)}° longitude, '
+          'at ${mentionedSatellite.altitude.toStringAsFixed(0)} km altitude '
+          'and ${mentionedSatellite.speed.toStringAsFixed(0)} km/h. '
+          'Position source: CelesTrak TLE'
+          '${satelliteUpdatedAt == null ? '.' : ' updated $satelliteUpdatedAt UTC.'}';
+    }
+
+    if (mentionedSatellite != null ||
+        _containsAny(normalized, [
+          'satellite details',
+          'selected satellite',
+          'tell me about',
+        ])) {
+      final satellite = mentionedSatellite ?? satellites[selectedIndex];
+      final position = liveCatalogAvailable
+          ? 'Its latest propagated position is '
+                '${satellite.latitude.toStringAsFixed(2)}° latitude, '
+                '${satellite.longitude.toStringAsFixed(2)}° longitude. '
+          : 'Live position data is currently unavailable. ';
+      return '${satellite.name} (NORAD ${satellite.norad}) is in the '
+          '${satellite.category.toLowerCase()}-orbit group at '
+          '${satellite.altitude.toStringAsFixed(0)} km altitude. $position'
+          'The app does not calculate visibility or pass times for a ground location.';
+    }
+
+    if (_containsAny(normalized, [
+      'overhead',
+      'visible',
+      'pass time',
+      'passes',
+    ])) {
+      return 'Live satellite positions are available, but this app does not '
+          'yet calculate which satellites are visible or when they pass over '
+          'a specific ground location.';
+    }
+
+    if (_containsAny(normalized, ['how many', 'count', 'catalog', 'tracked'])) {
+      final low = satellites
+          .where((satellite) => satellite.category == 'Low')
+          .length;
+      final medium = satellites
+          .where((satellite) => satellite.category == 'Medium')
+          .length;
+      final high = satellites
+          .where((satellite) => satellite.category == 'High')
+          .length;
+      return 'The loaded catalog has ${satellites.length} objects: $low low-orbit, $medium medium-orbit, and $high high-orbit entries.';
+    }
+
+    if (_containsAny(normalized, ['altitude', 'orbit group', 'category'])) {
+      final low = satellites
+          .where((satellite) => satellite.category == 'Low')
+          .length;
+      final medium = satellites
+          .where((satellite) => satellite.category == 'Medium')
+          .length;
+      final high = satellites
+          .where((satellite) => satellite.category == 'High')
+          .length;
+      return 'For this dashboard, Low means below 2,000 km, Medium means 2,000–34,999 km, and High means 35,000 km or above. Current catalog counts: Low $low, Medium $medium, High $high.';
+    }
+
+    if (_containsAny(normalized, ['help', 'what can you do', 'suggest'])) {
+      return 'Try: “What is the weather in Tokyo, Japan?”, “What time is it in London?”, “How many satellites are in the catalog?”, or “Tell me about the ISS”. Weather and orbital data require the live service; I’ll tell you if it is unavailable.';
+    }
+
+    if (requestedZone != null) {
+      final now = _timeForZone(requestedZone);
+      return 'It is ${_formatTime(now)} on ${_formatDate(now)} in ${TimeZoneChoice(requestedZone).label}.';
+    }
+
+    return 'I don’t have enough information to answer that from the catalog. Try a satellite name or NORAD ID, ask about altitude groups or catalog counts, or ask for a city’s current time.';
+  }
+
+  String? _timeZoneForQuestion(String question) {
+    for (final choice in timeZoneChoices) {
+      final city = choice.id.split('/').last.toLowerCase().replaceAll('_', ' ');
+      if (city.length > 2 && question.contains(city)) return choice.id;
+    }
+    return null;
+  }
+
+  bool _containsAny(String text, List<String> words) =>
+      words.any(text.contains);
+
+  DateTime _timeForZone(String? id) {
+    if (id == null) return DateTime.now();
+    return tz.TZDateTime.from(DateTime.now().toUtc(), tz.getLocation(id));
+  }
+
+  String _formatTime(DateTime time) =>
+      '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}:${time.second.toString().padLeft(2, '0')}';
+
+  String _formatDate(DateTime date) =>
+      '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+
+  @override
+  void dispose() {
+    globeRotation.dispose();
+    chatController.dispose();
+    weatherCityController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 800;
+    return Scaffold(
+      body: SafeArea(
+        child: compact ? _buildMobileLayout() : _buildDesktopLayout(),
+      ),
+    );
+  }
+
+  Widget _buildDesktopLayout() {
+    return Row(
+      children: [
+        _buildSidebar(),
+        Expanded(
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(child: _buildHeader()),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
+                sliver: SliverToBoxAdapter(child: _buildActivePageContent()),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMobileLayout() {
+    return Column(
+      children: [
+        Expanded(
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(child: _buildHeader()),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                sliver: SliverToBoxAdapter(child: _buildActivePageContent()),
+              ),
+            ],
+          ),
+        ),
+        _buildMobileNav(),
+      ],
+    );
+  }
+
+  Widget _buildActivePageContent() {
+    switch (activePage) {
+      case 1:
+        return Column(
+          children: [
+            SizedBox(
+              height: MediaQuery.sizeOf(context).width < 800 ? 420 : 620,
+              child: _buildGlobeCard(),
+            ),
+            const SizedBox(height: 16),
+            _selectedCard(satellites[selectedIndex]),
+          ],
+        );
+      case 2:
+        return _buildSatelliteDirectory();
+      case 3:
+        return _buildWorldClockPage();
+      case 4:
+        return _buildChat();
+      case 5:
+        return _buildWeatherPage();
+      default:
+        return Column(
+          children: [
+            _buildMetrics(),
+            const SizedBox(height: 18),
+            SizedBox(
+              height: MediaQuery.sizeOf(context).width < 800 ? 420 : 520,
+              child: _buildGlobeCard(),
+            ),
+            const SizedBox(height: 18),
+            _buildLowerGrid(),
+            const SizedBox(height: 18),
+            _buildChat(),
+          ],
+        );
+    }
+  }
+
+  Widget _buildSidebar() {
+    return Container(
+      width: 220,
+      decoration: const BoxDecoration(
+        color: Color(0xFF0D1320),
+        border: Border(right: BorderSide(color: Color(0xFF202A3A))),
+      ),
+      child: Column(
+        children: [
+          const SizedBox(height: 24),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            child: Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [Color(0xFF64D8FF), Color(0xFF8B5CF6)],
+                    ),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Icon(Icons.satellite_alt, color: Colors.white),
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  'SKY\nINTELLIGENCE',
+                  style: TextStyle(
+                    height: 1.05,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 32),
+          _navItem(Icons.grid_view_rounded, 'Overview', 0),
+          _navItem(Icons.public, 'Live globe', 1),
+          _navItem(Icons.satellite_alt, 'Satellites', 2),
+          _navItem(Icons.public, 'World clock', 3),
+          _navItem(Icons.chat_bubble_outline, 'Assistant', 4),
+          _navItem(Icons.cloud_outlined, 'Weather', 5),
+          const Spacer(),
+          Container(
+            margin: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF151F31),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFF26364D)),
+            ),
+            child: const Row(
+              children: [
+                CircleAvatar(
+                  radius: 16,
+                  backgroundColor: Color(0xFF64D8FF),
+                  child: Icon(Icons.person, size: 18, color: Color(0xFF07111D)),
+                ),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Mission User',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      Text(
+                        'Analyst',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF94A3B8),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _navItem(IconData icon, String label, int pageIndex) {
+    final active = activePage == pageIndex;
+    return Semantics(
+      button: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => setState(() => activePage = pageIndex),
+        child: Container(
+          height: 48,
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: active ? const Color(0xFF17233A) : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            border: active
+                ? const Border(
+                    left: BorderSide(color: Color(0xFF64D8FF), width: 3),
+                  )
+                : null,
+          ),
+          child: Row(
+            children: [
+              Icon(
+                icon,
+                size: 20,
+                color: active
+                    ? const Color(0xFF64D8FF)
+                    : const Color(0xFF8995A8),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  label,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: active ? Colors.white : const Color(0xFF8995A8),
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader() {
+    final pageCopy = switch (activePage) {
+      1 => (
+        'Live orbital globe',
+        'Explore satellite tracks and select an object',
+      ),
+      2 => ('Satellite directory', 'Browse and select catalog objects'),
+      3 => ('World clock', 'Current local time by city and time zone'),
+      4 => ('Sky Assistant', 'Ask questions about the dashboard'),
+      5 => ('Worldwide weather', 'Current conditions and forecast by city'),
+      _ => (
+        'Orbital Command Center',
+        'Live satellite intelligence and ground tracking',
+      ),
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final title = Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    pageCopy.$1,
+                    style: const TextStyle(
+                      fontSize: 25,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    pageCopy.$2,
+                    style: const TextStyle(color: Color(0xFF94A3B8)),
+                  ),
+                ],
+              );
+              final liveStatus = Row(
+                children: [
+                  Container(
+                    width: 10,
+                    height: 10,
+                    decoration: const BoxDecoration(
+                      color: Color(0xFF35D39C),
+                      shape: BoxShape.circle,
+                      boxShadow: [
+                        BoxShadow(color: Color(0xFF35D39C), blurRadius: 10),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      loadingLiveData ? 'Loading catalog...' : dataStatus,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFFB9C4D4),
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: dataError == null
+                        ? 'Refresh live catalog'
+                        : 'Live feed error: $dataError',
+                    onPressed: loadingLiveData ? null : _loadLiveCatalog,
+                    icon: loadingLiveData
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh, size: 18),
+                  ),
+                ],
+              );
+
+              if (constraints.maxWidth < 700) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [title, const SizedBox(height: 8), liveStatus],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: title),
+                  SizedBox(width: 280, child: liveStatus),
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 8),
+          WorldClock(timeZoneId: selectedTimeZoneId),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMetrics() {
+    final items = [
+      (
+        'Tracked',
+        satellites.length.toString(),
+        Icons.satellite_alt,
+        const Color(0xFF64D8FF),
+      ),
+      (
+        'In orbit',
+        satellites
+            .where((satellite) => satellite.category != 'High')
+            .length
+            .toString(),
+        Icons.public,
+        const Color(0xFF8B5CF6),
+      ),
+      (
+        'Catalog objects',
+        satellites.length.toString(),
+        Icons.place,
+        const Color(0xFF35D39C),
+      ),
+      (
+        'Low altitude',
+        satellites
+            .where((satellite) => satellite.category == 'Low')
+            .length
+            .toString(),
+        Icons.notifications_active,
+        const Color(0xFFFFB84D),
+      ),
+    ];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final count = constraints.maxWidth < 650 ? 2 : 4;
+        return GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: count,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            childAspectRatio: constraints.maxWidth < 650 ? 1.55 : 2.15,
+          ),
+          itemCount: items.length,
+          itemBuilder: (_, index) {
+            final item = items[index];
+            return Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFF101827),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFF202A3A)),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: item.$4.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(item.$3, color: item.$4),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          item.$2,
+                          style: const TextStyle(
+                            fontSize: 21,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        Text(
+                          item.$1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFF94A3B8),
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildGlobeCard() {
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF0B1120),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF202A3A)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onPanUpdate: (details) {
+          setState(() => dragRotation += details.delta.dx / 120);
+        },
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: AnimatedBuilder(
+                animation: globeRotation,
+                builder: (context, child) => CustomPaint(
+                  painter: GlobePainter(
+                    satellites: filtered,
+                    selectedIndex: selectedIndex,
+                    rotation: globeRotation.value * 2 * pi + dragRotation,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 18,
+              left: 18,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'LIVE ORBITAL VIEW',
+                    style: TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    satellites[selectedIndex].name,
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              top: 14,
+              right: 14,
+              child: PopupMenuButton<String>(
+                onSelected: (value) => setState(() => altitudeFilter = value),
+                itemBuilder: (_) => ['All', 'Low', 'Medium', 'High']
+                    .map(
+                      (value) => PopupMenuItem(
+                        value: value,
+                        child: Text('$value altitude'),
+                      ),
+                    )
+                    .toList(),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF151F31),
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: const Color(0xFF26364D)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '$altitudeFilter altitude',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      const SizedBox(width: 5),
+                      const Icon(Icons.keyboard_arrow_down, size: 16),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              right: 18,
+              bottom: 18,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xCC101827),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFF26364D)),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.rotate_90_degrees_ccw,
+                      size: 15,
+                      color: Color(0xFF64D8FF),
+                    ),
+                    SizedBox(width: 6),
+                    Text(
+                      'Auto-rotating · drag to turn',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSatelliteDirectory() {
+    final query = satelliteQuery.trim().toLowerCase();
+    final matches = satellites.indexed.where((entry) {
+      final satellite = entry.$2;
+      return satellite.name.toLowerCase().contains(query) ||
+          satellite.norad.toString().contains(query);
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          key: const Key('satellite-search'),
+          onChanged: (value) => setState(() => satelliteQuery = value),
+          decoration: InputDecoration(
+            hintText: 'Search name or NORAD ID',
+            prefixIcon: const Icon(Icons.search),
+            filled: true,
+            fillColor: const Color(0xFF101827),
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          '${matches.length} satellites in the loaded catalog',
+          style: const TextStyle(color: Color(0xFF94A3B8)),
+        ),
+        const SizedBox(height: 10),
+        if (matches.isEmpty)
+          _infoPanel('No satellites match that search.')
+        else
+          for (final entry in matches)
+            Card(
+              color: const Color(0xFF101827),
+              child: ListTile(
+                leading: Icon(Icons.satellite_alt, color: entry.$2.color),
+                title: Text(entry.$2.name),
+                subtitle: Text(
+                  'NORAD ${entry.$2.norad} · ${entry.$2.category} orbit',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => setState(() {
+                  selectedIndex = entry.$1;
+                  activePage = 1;
+                }),
+              ),
+            ),
+      ],
+    );
+  }
+
+  Widget _buildWorldClockPage() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _infoPanel(
+          'Choose any city or time zone in the IANA world database. '
+          'The clock updates every second and follows local daylight-saving rules.',
+          icon: Icons.public,
+        ),
+        const SizedBox(height: 16),
+        const Text(
+          'Find a city or country',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 8),
+        Autocomplete<TimeZoneChoice>(
+          displayStringForOption: (choice) => choice.label,
+          optionsBuilder: (value) {
+            final query = value.text.trim().toLowerCase();
+            if (query.isEmpty) return timeZoneChoices.take(30);
+            return timeZoneChoices
+                .where(
+                  (choice) =>
+                      choice.id.toLowerCase().contains(query) ||
+                      choice.label.toLowerCase().contains(query),
+                )
+                .take(30);
+          },
+          onSelected: (choice) {
+            setState(() => selectedTimeZoneId = choice.id);
+          },
+          fieldViewBuilder: (context, controller, focusNode, onFieldSubmitted) {
+            return TextField(
+              key: const Key('world-timezone-search'),
+              controller: controller,
+              focusNode: focusNode,
+              onSubmitted: (_) => onFieldSubmitted(),
+              decoration: InputDecoration(
+                hintText: 'Search city, country, or time zone',
+                prefixIcon: const Icon(Icons.search),
+                filled: true,
+                fillColor: const Color(0xFF101827),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 16),
+        WorldClock(timeZoneId: selectedTimeZoneId),
+      ],
+    );
+  }
+
+  Widget _infoPanel(String text, {IconData icon = Icons.info_outline}) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF26364D)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, color: const Color(0xFF64D8FF)),
+          const SizedBox(width: 12),
+          Expanded(child: Text(text, style: const TextStyle(height: 1.5))),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLowerGrid() {
+    final compact = MediaQuery.sizeOf(context).width < 650;
+    final selected = satellites[selectedIndex];
+    final maryland = satellites.take(4).toList();
+    if (compact) {
+      return Column(
+        children: [
+          _selectedCard(selected),
+          const SizedBox(height: 14),
+          _catalogWatchCard(maryland),
+        ],
+      );
+    }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: _selectedCard(selected)),
+        const SizedBox(width: 14),
+        Expanded(child: _catalogWatchCard(maryland)),
+      ],
+    );
+  }
+
+  Widget _selectedCard(Satellite selected) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF202A3A)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Selected satellite',
+            style: TextStyle(fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Container(
+                width: 54,
+                height: 54,
+                decoration: BoxDecoration(
+                  color: selected.color.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(Icons.satellite_alt, color: selected.color),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      selected.name,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                      ),
+                    ),
+                    Text(
+                      'NORAD ${selected.norad}',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _infoChip(
+                'Altitude',
+                '${selected.altitude.toStringAsFixed(0)} km',
+              ),
+              _infoChip('Speed', '${selected.speed.toStringAsFixed(0)} km/h'),
+              _infoChip('Category', selected.category),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _catalogWatchCard(List<Satellite> maryland) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF202A3A)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.public, size: 18, color: Color(0xFF35D39C)),
+              SizedBox(width: 7),
+              Text(
+                'Catalog sample',
+                style: TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          for (var index = 0; index < maryland.length; index++)
+            InkWell(
+              onTap: () => setState(() => selectedIndex = index),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.satellite_alt,
+                      size: 16,
+                      color: maryland[index].color,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        maryland[index].name,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    Text(
+                      '${maryland[index].altitude.toStringAsFixed(0)} km',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _infoChip(String label, String value) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF151F31),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 10),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            value,
+            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChat() {
+    return Container(
+      constraints: const BoxConstraints(maxHeight: 390),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF202A3A)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 14, 16, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.smart_toy_outlined,
+                      color: Color(0xFF64D8FF),
+                      size: 20,
+                    ),
+                    SizedBox(width: 8),
+                    Text(
+                      'Sky Assistant',
+                      style: TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ],
+                ),
+                SizedBox(height: 4),
+                Text(
+                  'Live weather and catalog helper · no generative AI model connected',
+                  style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Row(
+              children: [
+                _promptChip('What is the weather in Tokyo, Japan?'),
+                _promptChip('What time is it in Tokyo?'),
+                _promptChip('Tell me about the ISS'),
+                _promptChip('How many satellites are tracked?'),
+              ],
+            ),
+          ),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 160),
+            child: ListView.builder(
+              shrinkWrap: true,
+              reverse: true,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: messages.length,
+              itemBuilder: (_, index) {
+                final message = messages[messages.length - 1 - index];
+                final isUser = message['role'] == 'user';
+                return Align(
+                  alignment: isUser
+                      ? Alignment.centerRight
+                      : Alignment.centerLeft,
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    constraints: const BoxConstraints(maxWidth: 620),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isUser
+                          ? const Color(0xFF246B8E)
+                          : const Color(0xFF151F31),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      message['text']!,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const Key('assistant-chat-input'),
+                    controller: chatController,
+                    onSubmitted: (_) => sendMessage(),
+                    decoration: InputDecoration(
+                      hintText: 'Ask about the satellite dashboard...',
+                      isDense: true,
+                      filled: true,
+                      fillColor: const Color(0xFF151F31),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(color: Color(0xFF26364D)),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(color: Color(0xFF26364D)),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  onPressed: sendMessage,
+                  style: IconButton.styleFrom(
+                    backgroundColor: const Color(0xFF64D8FF),
+                    foregroundColor: const Color(0xFF07111D),
+                  ),
+                  icon: const Icon(Icons.send_rounded),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _promptChip(String text) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: ActionChip(
+        label: Text(text, style: const TextStyle(fontSize: 11)),
+        backgroundColor: const Color(0xFF151F31),
+        side: const BorderSide(color: Color(0xFF26364D)),
+        onPressed: () => sendMessage(text),
+      ),
+    );
+  }
+
+  Widget _buildMobileNav() {
+    return Container(
+      height: 66,
+      decoration: const BoxDecoration(
+        color: Color(0xFF101827),
+        border: Border(top: BorderSide(color: Color(0xFF202A3A))),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceAround,
+        children: [
+          _mobileNavItem(Icons.grid_view_rounded, 'Overview', 0),
+          _mobileNavItem(Icons.public, 'Globe', 1),
+          _mobileNavItem(Icons.satellite_alt, 'Satellites', 2),
+          _mobileNavItem(Icons.public, 'World', 3),
+          _mobileNavItem(Icons.chat_bubble_outline, 'Assistant', 4),
+          _mobileNavItem(Icons.cloud_outlined, 'Weather', 5),
+        ],
+      ),
+    );
+  }
+
+  Widget _mobileNavItem(IconData icon, String label, int index) {
+    final active = index == activePage;
+    return Expanded(
+      child: InkWell(
+        onTap: () => setState(() => activePage = index),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 20,
+              color: active ? const Color(0xFF64D8FF) : const Color(0xFF8995A8),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10,
+                color: active
+                    ? const Color(0xFF64D8FF)
+                    : const Color(0xFF8995A8),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class GlobePainter extends CustomPainter {
+  final List<Satellite> satellites;
+  final int selectedIndex;
+  final double rotation;
+
+  GlobePainter({
+    required this.satellites,
+    required this.selectedIndex,
+    required this.rotation,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width * 0.5, size.height * 0.5);
+    final radius = min(size.width, size.height) * 0.31;
+
+    final background = Paint()
+      ..shader = const RadialGradient(
+        colors: [Color(0xFF12324A), Color(0xFF090F1C)],
+      ).createShader(Rect.fromCircle(center: center, radius: radius * 1.9));
+    canvas.drawRect(Offset.zero & size, background);
+
+    for (var i = 0; i < 220; i++) {
+      final random = Random(i * 91);
+      final x = random.nextDouble() * size.width;
+      final y = random.nextDouble() * size.height;
+      canvas.drawCircle(
+        Offset(x, y),
+        i % 11 == 0 ? 1.1 : 0.45,
+        Paint()
+          ..color = Colors.white.withValues(
+            alpha: 0.1 + random.nextDouble() * 0.35,
+          ),
+      );
+    }
+
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    canvas.rotate(rotation);
+    canvas.translate(-center.dx, -center.dy);
+
+    final earthRect = Rect.fromCircle(center: center, radius: radius);
+    final earthPaint = Paint()
+      ..shader = const RadialGradient(
+        center: Alignment(-0.35, -0.3),
+        colors: [Color(0xFF4ABBEA), Color(0xFF0D668C), Color(0xFF08263A)],
+      ).createShader(earthRect);
+    canvas.drawCircle(center, radius, earthPaint);
+
+    final gridPaint = Paint()
+      ..color = const Color(0xFF75CBE8).withValues(alpha: 0.16)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    for (var i = -2; i <= 2; i++) {
+      final y = center.dy + i * radius * 0.32;
+      canvas.drawArc(
+        Rect.fromCenter(
+          center: Offset(center.dx, y),
+          width: radius * 1.82,
+          height: radius * 0.48,
+        ),
+        pi,
+        pi,
+        false,
+        gridPaint,
+      );
+    }
+    for (var i = -2; i <= 2; i++) {
+      final ellipseWidth = radius * (0.22 + (2 - i.abs()) * 0.22);
+      canvas.drawOval(
+        Rect.fromCenter(
+          center: center,
+          width: ellipseWidth,
+          height: radius * 2,
+        ),
+        gridPaint,
+      );
+    }
+
+    final orbitPaint = Paint()
+      ..color = const Color(0xFF64D8FF).withValues(alpha: 0.48)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+    canvas.drawOval(
+      Rect.fromCenter(
+        center: center,
+        width: radius * 2.35,
+        height: radius * 0.95,
+      ),
+      orbitPaint,
+    );
+
+    for (var i = 0; i < satellites.length; i++) {
+      final satellite = satellites[i];
+      final latitude = satellite.latitude * pi / 180;
+      final longitude = satellite.longitude * pi / 180 + rotation;
+      final orbitRadius =
+          radius * (1.1 + (satellite.altitude / 50000).clamp(0, 0.65));
+      final point = Offset(
+        center.dx + cos(latitude) * sin(longitude) * orbitRadius,
+        center.dy - sin(latitude) * orbitRadius * 0.55,
+      );
+
+      canvas.drawCircle(
+        point,
+        i == selectedIndex % satellites.length ? 7 : 4,
+        Paint()
+          ..color = i == selectedIndex % satellites.length
+              ? const Color(0xFFFFD166)
+              : satellite.color
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
+      );
+      canvas.drawCircle(
+        point,
+        i == selectedIndex % satellites.length ? 4 : 2.3,
+        Paint()
+          ..color = i == selectedIndex % satellites.length
+              ? const Color(0xFFFFD166)
+              : satellite.color,
+      );
+    }
+
+    final mdAngle = -2.2;
+    final mdPoint = Offset(
+      center.dx + cos(mdAngle) * radius,
+      center.dy + sin(mdAngle) * radius,
+    );
+    canvas.drawCircle(
+      mdPoint,
+      5,
+      Paint()
+        ..color = Colors.white
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant GlobePainter oldDelegate) =>
+      oldDelegate.satellites != satellites ||
+      oldDelegate.selectedIndex != selectedIndex ||
+      oldDelegate.rotation != rotation;
+}
