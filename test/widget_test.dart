@@ -84,4 +84,32 @@ void main() {
     expect(find.byKey(const Key('weather-city-search')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('assistant can be opened and used from another page', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const SkyIntelligenceApp());
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.text('Weather'));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final assistantButton = find.byKey(const Key('global-assistant-button'));
+    expect(assistantButton, findsOneWidget);
+    await tester.tap(assistantButton);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const Key('assistant-chat-input')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const Key('assistant-chat-input')),
+      'How many satellites are tracked?',
+    );
+    await tester.tap(find.byIcon(Icons.send_rounded));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('The loaded catalog has'), findsOneWidget);
+  });
 }

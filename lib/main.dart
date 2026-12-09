@@ -892,9 +892,32 @@ class _DashboardPageState extends State<DashboardPage>
     final compact = MediaQuery.sizeOf(context).width < 800;
     return Scaffold(
       body: SafeArea(
-        child: compact ? _buildMobileLayout() : _buildDesktopLayout(),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: compact ? _buildMobileLayout() : _buildDesktopLayout(),
+            ),
+            if (activePage != 4)
+              Positioned(
+                right: compact ? 12 : 24,
+                bottom: compact ? 78 : 24,
+                child: FloatingActionButton.extended(
+                  key: const Key('global-assistant-button'),
+                  onPressed: _openAssistant,
+                  icon: const Icon(Icons.chat_bubble_outline),
+                  label: const Text('Ask Sky'),
+                  backgroundColor: const Color(0xFF64D8FF),
+                  foregroundColor: const Color(0xFF07111D),
+                ),
+              ),
+          ],
+        ),
       ),
     );
+  }
+
+  void _openAssistant() {
+    setState(() => activePage = 4);
   }
 
   Widget _buildDesktopLayout() {
