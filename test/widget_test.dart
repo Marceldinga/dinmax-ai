@@ -61,6 +61,12 @@ void main() {
     await tester.tap(find.text('Live globe').first);
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('Live orbital globe'), findsOneWidget);
+
+    await tester.tap(find.text('Space & Earth'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Space & Earth intelligence'), findsOneWidget);
+    expect(find.byKey(const Key('intelligence-refresh')), findsOneWidget);
+    expect(find.textContaining('NOAA SWPC'), findsOneWidget);
   });
 
   testWidgets('World clock is reachable on a phone-sized screen', (

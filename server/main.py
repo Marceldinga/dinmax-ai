@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,22 @@ OPEN_METEO_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
 CELESTRAK_GP_URL = "https://celestrak.org/NORAD/elements/gp.php"
 CELESTRAK_GROUPS = ("active", "analyst", "stations")
+NOAA_KP_URL = (
+    "https://services.swpc.noaa.gov/json/planetary_k_index_1m.json"
+)
+NOAA_SOLAR_WIND_URL = (
+    "https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json"
+)
+NOAA_XRAY_URL = (
+    "https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json"
+)
+USGS_EARTHQUAKE_URL = (
+    "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson"
+)
+NASA_EONET_URL = "https://eonet.gsfc.nasa.gov/api/v3/events"
+NASA_NEO_URL = "https://api.nasa.gov/neo/rest/v1/feed"
+OPEN_METEO_AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+SPACEDEV_LAUNCH_URL = "https://ll.thespacedevs.com/2.2.0/launch/upcoming/"
 HTTP_HEADERS = {"User-Agent": "SkyIntelligence/1.0 (weather and orbital dashboard)"}
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ASSISTANT_MEMORY_PATH = Path(
@@ -86,6 +103,8 @@ app = FastAPI(title="Sky Intelligence API", version="1.0.0")
 _timescale = load.timescale(builtin=True)
 _satellite_lock = threading.Lock()
 _satellite_cache: tuple[float, dict] | None = None
+_intelligence_lock = threading.Lock()
+_intelligence_cache: tuple[float, tuple[float, float], dict] | None = None
 
 
 def _request_json(url: str, params: dict[str, str], timeout: int = 15) -> dict:
@@ -103,6 +122,286 @@ def _request_json(url: str, params: dict[str, str], timeout: int = 15) -> dict:
             status_code=502,
             detail="The live data provider is temporarily unavailable.",
         ) from error
+
+
+def _fetch_optional_json(
+    url: str, params: dict[str, str] | None = None
+) -> tuple[dict | list | None, str | None]:
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers=HTTP_HEADERS,
+            timeout=12,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, (dict, list)):
+            raise ValueError("Provider returned an unexpected JSON shape.")
+        return payload, None
+    except (requests.RequestException, ValueError) as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+def _latest_series_record(payload: dict | list | None) -> dict:
+    if not isinstance(payload, list) or not payload:
+        return {}
+    if isinstance(payload[0], list):
+        headers = [str(value) for value in payload[0]]
+        records = [
+            dict(zip(headers, row))
+            for row in payload[1:]
+            if isinstance(row, list) and len(row) == len(headers)
+        ]
+    else:
+        records = [row for row in payload if isinstance(row, dict)]
+    return max(
+        records,
+        key=lambda record: str(
+            record.get("time_tag") or record.get("time") or ""
+        ),
+        default={},
+    )
+
+
+def _numeric_field(record: dict, *names: str) -> float | None:
+    for name in names:
+        try:
+            value = record.get(name)
+            if value not in (None, ""):
+                return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _intelligence_snapshot(latitude: float, longitude: float) -> dict:
+    global _intelligence_cache
+    location = (round(latitude, 3), round(longitude, 3))
+    with _intelligence_lock:
+        now = time.monotonic()
+        if (
+            _intelligence_cache
+            and _intelligence_cache[1] == location
+            and now - _intelligence_cache[0] < 600
+        ):
+            return _intelligence_cache[2]
+
+        today = datetime.now(timezone.utc).date()
+        neo_params = {
+            "start_date": today.isoformat(),
+            "end_date": (today + timedelta(days=7)).isoformat(),
+            "api_key": os.getenv("NASA_API_KEY", "DEMO_KEY"),
+        }
+        sources = {
+            "geomagnetic": (NOAA_KP_URL, None, "NOAA SWPC planetary K-index"),
+            "solar_wind": (NOAA_SOLAR_WIND_URL, None, "NOAA SWPC solar wind"),
+            "solar_xray": (NOAA_XRAY_URL, None, "NOAA GOES X-ray measurements"),
+            "earthquakes": (USGS_EARTHQUAKE_URL, None, "USGS earthquakes (past day)"),
+            "natural_events": (
+                NASA_EONET_URL,
+                {"status": "open", "days": "30"},
+                "NASA EONET open events",
+            ),
+            "near_earth_objects": (NASA_NEO_URL, neo_params, "NASA Near Earth Objects"),
+            "air_quality": (
+                OPEN_METEO_AIR_URL,
+                {
+                    "latitude": str(latitude),
+                    "longitude": str(longitude),
+                    "current": "pm10,pm2_5,european_aqi,uv_index",
+                    "timezone": "auto",
+                },
+                "Open-Meteo air quality",
+            ),
+            "launches": (
+                SPACEDEV_LAUNCH_URL,
+                {"limit": "10", "ordering": "net"},
+                "The Space Devs launch schedule",
+            ),
+        }
+
+        results: dict[str, tuple[dict | list | None, str | None]] = {}
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = {
+                key: executor.submit(_fetch_optional_json, url, params)
+                for key, (url, params, _) in sources.items()
+            }
+            for key, future in futures.items():
+                try:
+                    results[key] = future.result()
+                except Exception as error:
+                    results[key] = (None, f"{type(error).__name__}: {error}")
+
+        retrieved_at = datetime.now(timezone.utc).isoformat()
+        source_status = []
+        for key, (_, _, name) in sources.items():
+            payload, error = results[key]
+            source_status.append(
+                {
+                    "key": key,
+                    "name": name,
+                    "status": "online" if payload is not None else "unavailable",
+                    "retrieved_at_utc": retrieved_at,
+                    "error": error,
+                }
+            )
+
+        kp_record = _latest_series_record(results["geomagnetic"][0])
+        wind_record = _latest_series_record(results["solar_wind"][0])
+        xray_payload = results["solar_xray"][0]
+        xray_record = _latest_series_record(xray_payload)
+        if isinstance(xray_payload, list):
+            xray_record = max(
+                [
+                    row
+                    for row in xray_payload
+                    if isinstance(row, dict)
+                    and row.get("energy") == "0.1-0.8nm"
+                ],
+                key=lambda row: str(row.get("time_tag") or ""),
+                default=xray_record,
+            )
+        kp_value = _numeric_field(kp_record, "estimated_kp", "kp_index", "Kp")
+        wind_speed = _numeric_field(wind_record, "proton_speed", "speed")
+        xray_flux = _numeric_field(xray_record, "flux")
+
+        quake_payload = results["earthquakes"][0]
+        quakes = []
+        if isinstance(quake_payload, dict):
+            for feature in quake_payload.get("features", [])[:100]:
+                properties = feature.get("properties") or {}
+                coordinates = (feature.get("geometry") or {}).get("coordinates") or []
+                if len(coordinates) >= 2:
+                    quakes.append(
+                        {
+                            "id": feature.get("id"),
+                            "magnitude": properties.get("mag"),
+                            "place": properties.get("place", "Unknown location"),
+                            "time_utc": (
+                                datetime.fromtimestamp(
+                                    properties["time"] / 1000, timezone.utc
+                                ).isoformat()
+                                if isinstance(properties.get("time"), (int, float))
+                                else None
+                            ),
+                            "longitude": coordinates[0],
+                            "latitude": coordinates[1],
+                            "depth_km": coordinates[2] if len(coordinates) > 2 else None,
+                            "url": properties.get("url"),
+                        }
+                    )
+
+        eonet_payload = results["natural_events"][0]
+        events = []
+        if isinstance(eonet_payload, dict):
+            for event in eonet_payload.get("events", [])[:50]:
+                geometries = event.get("geometry") or []
+                latest = geometries[-1] if geometries else {}
+                events.append(
+                    {
+                        "title": event.get("title", "Unspecified event"),
+                        "categories": [
+                            category.get("title", "")
+                            for category in event.get("categories", [])
+                        ],
+                        "observed_at": latest.get("date"),
+                        "coordinates": (latest.get("coordinates") if latest else None),
+                        "url": next(
+                            (
+                                link.get("href")
+                                for link in event.get("sources", [])
+                                if link.get("href")
+                            ),
+                            None,
+                        ),
+                    }
+                )
+
+        neo_payload = results["near_earth_objects"][0]
+        asteroids = []
+        if isinstance(neo_payload, dict):
+            daily_objects = neo_payload.get("near_earth_objects") or {}
+            for objects in daily_objects.values():
+                for asteroid in objects:
+                    approach = (asteroid.get("close_approach_data") or [{}])[0]
+                    diameter = asteroid.get("estimated_diameter", {}).get("kilometers", {})
+                    asteroids.append(
+                        {
+                            "name": asteroid.get("name"),
+                            "is_potentially_hazardous": asteroid.get(
+                                "is_potentially_hazardous_asteroid"
+                            ),
+                            "close_approach_date": approach.get(
+                                "close_approach_date"
+                            ),
+                            "miss_distance_km": (
+                                approach.get("miss_distance", {}).get("kilometers")
+                            ),
+                            "relative_velocity_kms": (
+                                approach.get("relative_velocity", {}).get(
+                                    "kilometers_per_second"
+                                )
+                            ),
+                            "estimated_diameter_km": diameter.get("estimated_diameter_max"),
+                        }
+                    )
+            asteroids.sort(
+                key=lambda item: float(item["miss_distance_km"])
+                if item["miss_distance_km"] is not None
+                else float("inf")
+            )
+
+        launch_payload = results["launches"][0]
+        launches = []
+        if isinstance(launch_payload, dict):
+            for launch in launch_payload.get("results", [])[:10]:
+                pad = launch.get("pad") or {}
+                launches.append(
+                    {
+                        "name": launch.get("name", "Unspecified launch"),
+                        "net": launch.get("net"),
+                        "status": (launch.get("status") or {}).get("name"),
+                        "location": (pad.get("location") or {}).get("name"),
+                    }
+                )
+
+        air_payload = results["air_quality"][0]
+        air_current = air_payload.get("current", {}) if isinstance(air_payload, dict) else {}
+        snapshot = {
+            "updated_at_utc": retrieved_at,
+            "region": {"latitude": latitude, "longitude": longitude},
+            "sources": source_status,
+            "space_weather": {
+                "kp_index": kp_value,
+                "kp_time": kp_record.get("time_tag"),
+                "solar_wind_speed_kms": wind_speed,
+                "solar_wind_time": wind_record.get("time_tag"),
+                "xray_flux_w_m2": xray_flux,
+                "xray_time": xray_record.get("time_tag"),
+                "xray_energy_band": xray_record.get("energy"),
+            },
+            "earthquakes": quakes,
+            "natural_events": events,
+            "near_earth_objects": asteroids[:20],
+            "launches": launches,
+            "air_quality": air_current,
+            "limitations": (
+                "Public-source observations and schedules only. Provider outages, "
+                "coverage limits, and update intervals apply. Not an emergency, "
+                "collision-avoidance, or operational safety service."
+            ),
+        }
+        _intelligence_cache = (now, location, snapshot)
+        return snapshot
+
+
+@app.get("/api/intelligence")
+def intelligence(
+    latitude: float = Query(default=38.9072, ge=-90, le=90),
+    longitude: float = Query(default=-77.0369, ge=-180, le=180),
+) -> dict:
+    return _intelligence_snapshot(latitude, longitude)
 
 
 def _weather_description(code: int | None) -> str:
@@ -683,6 +982,22 @@ def _fetch_satellite_positions() -> dict:
                 failed += 1
                 continue
             category = "LOW" if altitude < 2000 else "MEDIUM" if altitude < 35000 else "HIGH"
+            mean_motion = float(satellite.model.no_kozai)
+            period_min = 2 * 3.141592653589793 / mean_motion
+            semi_major_axis_km = (
+                398600.4418 / (mean_motion / 60) ** 2
+            ) ** (1 / 3)
+            mean_altitude_km = semi_major_axis_km - 6378.137
+            eccentricity = float(satellite.model.ecco)
+            orbit_class = (
+                "LEO"
+                if mean_altitude_km < 2000
+                else "MEO"
+                if mean_altitude_km < 34000
+                else "GEO"
+                if mean_altitude_km <= 38000 and eccentricity < 0.1
+                else "HEO"
+            )
             records.append(
                 {
                     "name": satellite.name,
@@ -696,6 +1011,10 @@ def _fetch_satellite_positions() -> dict:
                         * 3600
                     ),
                     "category": category,
+                    "orbit_class": orbit_class,
+                    "period_min": period_min,
+                    "semi_major_axis_km": semi_major_axis_km,
+                    "eccentricity": eccentricity,
                     "x": float(xyz[0]),
                     "y": float(xyz[1]),
                     "z": float(xyz[2]),
@@ -732,7 +1051,7 @@ def satellite_positions() -> dict:
     global _satellite_cache
     with _satellite_lock:
         now = time.monotonic()
-        if _satellite_cache and now - _satellite_cache[0] < 7200:
+        if _satellite_cache and now - _satellite_cache[0] < 600:
             return _satellite_cache[1]
         result = _fetch_satellite_positions()
         _satellite_cache = (now, result)

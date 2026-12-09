@@ -6,6 +6,10 @@ Cross-platform Flutter satellite dashboard with a Railway-hosted FastAPI backend
 
 - Current weather and a three-day forecast for cities worldwide, using Open-Meteo.
 - Live positions propagated with Skyfield from CelesTrak's active, analyst, and station orbital-element groups, including cataloged debris where elements are available.
+- A **Space & Earth** page with NOAA SWPC/GOES space-weather measurements, USGS earthquake records, NASA EONET natural events, NASA near-Earth-object close-approach data, public launch schedules, and regional Open-Meteo air quality.
+- Per-provider availability and retrieval timestamps; one failed public source does not hide data from other sources.
+- Satellite orbit class and orbital period calculated from published orbital elements.
+- Automatic ten-minute dashboard refresh, alongside manual refresh controls.
 - Local data assistant that searches the live satellite catalog and uses worldwide weather and city-time services.
 - Current clock and searchable worldwide time zones.
 
@@ -13,7 +17,9 @@ The assistant does not use OpenAI or send questions to an external AI provider. 
 
 This is a local retrieval-and-rules assistant, not a generative language model: it does not train model weights or answer arbitrary topics. Its aggregate memory changes which supported prompts it suggests most often.
 
-The globe plots a sample of up to 1,500 objects so rotation remains smooth; the satellite directory searches the complete loaded catalog. The catalog count is not the same as the number of objects in the historical satellite catalog: only objects with usable published orbital elements can be propagated to a current position. CelesTrak refreshes group data on its own schedule, so this service caches the catalog for up to two hours.
+The globe plots a sample of up to 1,500 objects so rotation remains smooth; the satellite directory searches the complete loaded catalog. The catalog count is not the same as the number of objects in the historical satellite catalog: only objects with usable published orbital elements can be propagated to a current position. Satellite positions and public intelligence snapshots are cached for up to ten minutes. Upstream providers publish on their own schedules, so refresh does not mean every measurement is newly observed.
+
+The intelligence page uses public feeds and makes no earthquake, volcano, or severe-weather predictions. NASA NEO access uses the public `DEMO_KEY` unless `NASA_API_KEY` is configured in the server environment; NASA rate limits apply. Launch data depends on the public Space Devs Launch Library and may be unavailable or delayed. These feeds are for research and informational use, not emergency notification, certified collision avoidance, or operational safety.
 
 ## Run locally
 

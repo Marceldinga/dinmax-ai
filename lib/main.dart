@@ -208,6 +208,8 @@ class Satellite {
   final double altitude;
   final double speed;
   final String category;
+  final String orbitClass;
+  final double? periodMinutes;
   final Color color;
 
   const Satellite({
@@ -218,6 +220,8 @@ class Satellite {
     required this.altitude,
     required this.speed,
     required this.category,
+    this.orbitClass = 'Unknown',
+    this.periodMinutes,
     required this.color,
   });
 }
@@ -241,6 +245,16 @@ class _DashboardPageState extends State<DashboardPage>
   int citySearchGeneration = 0;
   String? placeSearchError;
   late final AnimationController globeRotation;
+  late final Timer dashboardRefreshTimer;
+  final TextEditingController monitorLatitudeController =
+      TextEditingController(text: '38.9072');
+  final TextEditingController monitorLongitudeController =
+      TextEditingController(text: '-77.0369');
+  double monitorLatitude = 38.9072;
+  double monitorLongitude = -77.0369;
+  bool loadingIntelligence = false;
+  String? intelligenceError;
+  Map<String, dynamic>? intelligenceData;
   double dragRotation = 0;
   bool chatResponding = false;
   final TextEditingController chatController = TextEditingController();
@@ -341,7 +355,18 @@ class _DashboardPageState extends State<DashboardPage>
       duration: const Duration(seconds: 36),
     )..repeat();
     _loadLiveCatalog();
+    _loadIntelligence();
     _loadAssistantPrompts();
+    dashboardRefreshTimer = Timer.periodic(const Duration(minutes: 10), (_) {
+      if (!mounted) return;
+      if (!loadingLiveData) unawaited(_loadLiveCatalog());
+      if (!loadingIntelligence) {
+        unawaited(_loadIntelligence(
+          latitude: monitorLatitude,
+          longitude: monitorLongitude,
+        ));
+      }
+    });
   }
 
   Future<void> _loadLiveCatalog() async {
@@ -366,6 +391,8 @@ class _DashboardPageState extends State<DashboardPage>
         final altitude = (item['altitude_km'] as num).toDouble();
         final speed = (item['speed_kmh'] as num).toDouble();
         final rawCategory = item['category'] as String;
+        final orbitClass = item['orbit_class'] as String? ?? 'Unknown';
+        final periodMinutes = (item['period_min'] as num?)?.toDouble();
         final category =
             '${rawCategory[0]}${rawCategory.substring(1).toLowerCase()}';
         final color = category == 'Low'
@@ -382,6 +409,8 @@ class _DashboardPageState extends State<DashboardPage>
             altitude: altitude,
             speed: speed,
             category: category,
+            orbitClass: orbitClass,
+            periodMinutes: periodMinutes,
             color: color,
           ),
         );
@@ -416,6 +445,42 @@ class _DashboardPageState extends State<DashboardPage>
       });
     } finally {
       if (mounted) setState(() => loadingLiveData = false);
+    }
+  }
+
+  Future<void> _loadIntelligence({double? latitude, double? longitude}) async {
+    final selectedLatitude = latitude ?? monitorLatitude;
+    final selectedLongitude = longitude ?? monitorLongitude;
+    if (!mounted) return;
+    setState(() {
+      loadingIntelligence = true;
+      intelligenceError = null;
+    });
+    try {
+      final response = await http
+          .get(
+            _apiUri('/api/intelligence', {
+              'latitude': selectedLatitude.toString(),
+              'longitude': selectedLongitude.toString(),
+            }),
+          )
+          .timeout(const Duration(seconds: 25));
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      if (response.statusCode != 200) {
+        throw Exception(
+          decoded['detail']?.toString() ?? 'Intelligence service error.',
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        intelligenceData = decoded;
+        monitorLatitude = selectedLatitude;
+        monitorLongitude = selectedLongitude;
+      });
+    } catch (error) {
+      if (mounted) setState(() => intelligenceError = error.toString());
+    } finally {
+      if (mounted) setState(() => loadingIntelligence = false);
     }
   }
 
@@ -838,6 +903,351 @@ class _DashboardPageState extends State<DashboardPage>
         'Updated ${current['time']} local time (Open-Meteo).';
   }
 
+  List<Map<String, dynamic>> _intelligenceRecords(String key) {
+    final values = intelligenceData?[key] as List<dynamic>? ?? const [];
+    return values.whereType<Map<String, dynamic>>().toList();
+  }
+
+  Widget _intelligenceMetric(String label, String value, IconData icon) {
+    return Container(
+      constraints: const BoxConstraints(minWidth: 150),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF26364D)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 20, color: const Color(0xFF64D8FF)),
+          const SizedBox(width: 10),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(value, style: const TextStyle(fontWeight: FontWeight.w800)),
+              Text(
+                label,
+                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildIntelligencePage() {
+    final data = intelligenceData;
+    final spaceWeather =
+        data?['space_weather'] as Map<String, dynamic>? ?? const {};
+    final airQuality =
+        data?['air_quality'] as Map<String, dynamic>? ?? const {};
+    final sourceStatuses = data?['sources'] as List<dynamic>? ?? const [];
+    final quakes = _intelligenceRecords('earthquakes');
+    final events = _intelligenceRecords('natural_events');
+    final asteroids = _intelligenceRecords('near_earth_objects');
+    final launches = _intelligenceRecords('launches');
+    final kp = spaceWeather['kp_index'] as num?;
+    final solarWind = spaceWeather['solar_wind_speed_kms'] as num?;
+    final xray = spaceWeather['xray_flux_w_m2'] as num?;
+    final aqi = airQuality['european_aqi'] as num?;
+    final pm25 = airQuality['pm2_5'] as num?;
+    final pm10 = airQuality['pm10'] as num?;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _infoPanel(
+          'Civilian research view of live public observations and schedules. '
+          'A provider can be unavailable independently; every result is '
+          'reported with source status. These feeds are not certified warnings '
+          'or operational safety data.',
+          icon: Icons.policy_outlined,
+        ),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFF101827),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFF26364D)),
+          ),
+          child: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              const Text(
+                'Regional observations',
+                style: TextStyle(fontWeight: FontWeight.w800),
+              ),
+              SizedBox(
+                width: 120,
+                child: TextField(
+                  key: const Key('intelligence-latitude'),
+                  controller: monitorLatitudeController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Latitude',
+                    isDense: true,
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 120,
+                child: TextField(
+                  key: const Key('intelligence-longitude'),
+                  controller: monitorLongitudeController,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Longitude',
+                    isDense: true,
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                key: const Key('intelligence-refresh'),
+                onPressed: loadingIntelligence
+                    ? null
+                    : () {
+                        final latitude =
+                            double.tryParse(monitorLatitudeController.text);
+                        final longitude =
+                            double.tryParse(monitorLongitudeController.text);
+                        if (latitude == null ||
+                            longitude == null ||
+                            latitude < -90 ||
+                            latitude > 90 ||
+                            longitude < -180 ||
+                            longitude > 180) {
+                          setState(
+                            () => intelligenceError =
+                                'Enter latitude from -90 to 90 and longitude from -180 to 180.',
+                          );
+                          return;
+                        }
+                        _loadIntelligence(
+                          latitude: latitude,
+                          longitude: longitude,
+                        );
+                      },
+                icon: loadingIntelligence
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh),
+                label: const Text('Refresh'),
+              ),
+            ],
+          ),
+        ),
+        if (intelligenceError != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            'Intelligence refresh failed: $intelligenceError',
+            style: const TextStyle(color: Color(0xFFFF8A8A)),
+          ),
+        ],
+        const SizedBox(height: 10),
+        Text(
+          data == null
+              ? 'Waiting for first source check…'
+              : 'Last checked ${data['updated_at_utc'] ?? 'unknown'} · '
+                    '10-minute refresh interval',
+          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+        ),
+        if (sourceStatuses.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final item in sourceStatuses.whereType<Map<String, dynamic>>())
+                Chip(
+                  avatar: Icon(
+                    item['status'] == 'online'
+                        ? Icons.check_circle
+                        : Icons.error_outline,
+                    size: 16,
+                    color: item['status'] == 'online'
+                        ? const Color(0xFF35D39C)
+                        : const Color(0xFFFF8A8A),
+                  ),
+                  label: Text(
+                    '${item['name']}: ${item['status']}',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  backgroundColor: const Color(0xFF101827),
+                  side: const BorderSide(color: Color(0xFF26364D)),
+                ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 18),
+        const Text(
+          'Space weather observations · NOAA SWPC / GOES',
+          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            _intelligenceMetric(
+              'Planetary K-index',
+              kp == null ? 'Unavailable' : kp.toStringAsFixed(1),
+              Icons.bolt,
+            ),
+            _intelligenceMetric(
+              'Solar wind speed',
+              solarWind == null
+                  ? 'Unavailable'
+                  : '${solarWind.toStringAsFixed(0)} km/s',
+              Icons.air,
+            ),
+            _intelligenceMetric(
+              'GOES ${spaceWeather['xray_energy_band'] ?? 'X-ray'} flux',
+              xray == null ? 'Unavailable' : '${xray.toStringAsExponential(2)} W/m²',
+              Icons.wb_sunny_outlined,
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'Observation times (UTC): K-index ${spaceWeather['kp_time'] ?? 'unavailable'} · '
+          'solar wind ${spaceWeather['solar_wind_time'] ?? 'unavailable'} · '
+          'X-ray ${spaceWeather['xray_time'] ?? 'unavailable'}.',
+          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+        ),
+        const SizedBox(height: 18),
+        const Text(
+          'Regional air quality · Open-Meteo',
+          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            _intelligenceMetric(
+              'European AQI',
+              aqi == null ? 'Unavailable' : aqi.toStringAsFixed(0),
+              Icons.air_rounded,
+            ),
+            _intelligenceMetric(
+              'PM2.5',
+              pm25 == null ? 'Unavailable' : '${pm25.toStringAsFixed(1)} µg/m³',
+              Icons.grain,
+            ),
+            _intelligenceMetric(
+              'PM10',
+              pm10 == null ? 'Unavailable' : '${pm10.toStringAsFixed(1)} µg/m³',
+              Icons.blur_on,
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        _buildIntelligenceList(
+          'USGS earthquakes · past 24 hours',
+          quakes,
+          (item) =>
+              'M${item['magnitude'] ?? 'n/a'} · ${item['place'] ?? 'Location unavailable'}',
+          (item) =>
+              'Depth ${item['depth_km'] ?? 'n/a'} km · ${item['time_utc'] ?? 'time unavailable'}',
+          emptyText: 'No earthquake records returned by USGS.',
+        ),
+        const SizedBox(height: 14),
+        _buildIntelligenceList(
+          'NASA EONET open natural events · past 30 days',
+          events,
+          (item) => item['title']?.toString() ?? 'Unspecified event',
+          (item) =>
+              '${(item['categories'] as List<dynamic>? ?? const []).join(', ')} · '
+              '${item['observed_at'] ?? 'observation date unavailable'}',
+          emptyText: 'No open event records returned by NASA EONET.',
+        ),
+        const SizedBox(height: 14),
+        _buildIntelligenceList(
+          'NASA near-Earth object close approaches · 7 days',
+          asteroids,
+          (item) =>
+              '${item['name'] ?? 'Unnamed object'} · '
+              '${item['is_potentially_hazardous'] == true ? 'NASA hazard classification: potentially hazardous' : 'NASA hazard classification: not flagged'}',
+          (item) =>
+              'Approach ${item['close_approach_date'] ?? 'date unavailable'} · '
+              '${item['miss_distance_km'] ?? 'distance unavailable'} km',
+          emptyText: 'No NEO records returned. This is not a collision warning.',
+        ),
+        const SizedBox(height: 14),
+        _buildIntelligenceList(
+          'Publicly scheduled launches',
+          launches,
+          (item) => item['name']?.toString() ?? 'Unspecified launch',
+          (item) =>
+              '${item['net'] ?? 'Time unannounced'} · '
+              '${item['status'] ?? 'Status unreported'} · '
+              '${item['location'] ?? 'Launch location unreported'}',
+          emptyText: 'No upcoming launch records returned by the provider.',
+        ),
+      ],
+    );
+  }
+
+  Widget _buildIntelligenceList(
+    String title,
+    List<Map<String, dynamic>> records,
+    String Function(Map<String, dynamic>) headline,
+    String Function(Map<String, dynamic>) detail, {
+    required String emptyText,
+  }) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(15),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF26364D)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+          const SizedBox(height: 8),
+          if (records.isEmpty)
+            Text(emptyText, style: const TextStyle(color: Color(0xFF94A3B8)))
+          else
+            for (final record in records.take(8))
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(headline(record)),
+                    const SizedBox(height: 2),
+                    Text(
+                      detail(record),
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildWeatherPage() {
     final weather = weatherData;
     final current = weather?['current'] as Map<String, dynamic>?;
@@ -1232,8 +1642,11 @@ class _DashboardPageState extends State<DashboardPage>
 
   @override
   void dispose() {
+    dashboardRefreshTimer.cancel();
     globeRotation.dispose();
     chatController.dispose();
+    monitorLatitudeController.dispose();
+    monitorLongitudeController.dispose();
     super.dispose();
   }
 
@@ -1329,6 +1742,8 @@ class _DashboardPageState extends State<DashboardPage>
         return _buildChat();
       case 5:
         return _buildWeatherPage();
+      case 6:
+        return _buildIntelligencePage();
       default:
         return Column(
           children: [
@@ -1392,6 +1807,7 @@ class _DashboardPageState extends State<DashboardPage>
           _navItem(Icons.public, 'World clock', 3),
           _navItem(Icons.chat_bubble_outline, 'Assistant', 4),
           _navItem(Icons.cloud_outlined, 'Weather', 5),
+          _navItem(Icons.radar, 'Space & Earth', 6),
           const Spacer(),
           Container(
             margin: const EdgeInsets.all(16),
@@ -1492,6 +1908,10 @@ class _DashboardPageState extends State<DashboardPage>
       3 => ('World clock', 'Current local time by city and time zone'),
       4 => ('Sky Assistant', 'Ask questions about the dashboard'),
       5 => ('Worldwide weather', 'Current conditions and forecast by city'),
+      6 => (
+        'Space & Earth intelligence',
+        'Public space-weather, natural-event, and environmental observations',
+      ),
       _ => (
         'Orbital Command Center',
         'Live satellite intelligence and ground tracking',
@@ -1891,7 +2311,8 @@ class _DashboardPageState extends State<DashboardPage>
                 leading: Icon(Icons.satellite_alt, color: entry.$2.color),
                 title: Text(entry.$2.name),
                 subtitle: Text(
-                  'NORAD ${entry.$2.norad} · ${entry.$2.category} orbit',
+                  'NORAD ${entry.$2.norad} · '
+                  '${entry.$2.orbitClass == 'Unknown' ? '${entry.$2.category} altitude group' : entry.$2.orbitClass}',
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => setState(() {
@@ -2077,7 +2498,14 @@ class _DashboardPageState extends State<DashboardPage>
                 '${selected.altitude.toStringAsFixed(0)} km',
               ),
               _infoChip('Speed', '${selected.speed.toStringAsFixed(0)} km/h'),
-              _infoChip('Category', selected.category),
+              _infoChip(
+                'Orbit',
+                selected.orbitClass == 'Unknown'
+                    ? selected.category
+                    : selected.orbitClass,
+              ),
+              if (selected.periodMinutes case final period?)
+                _infoChip('Period', '${period.toStringAsFixed(1)} min'),
             ],
           ),
         ],
@@ -2352,6 +2780,7 @@ class _DashboardPageState extends State<DashboardPage>
           _mobileNavItem(Icons.public, 'World', 3),
           _mobileNavItem(Icons.chat_bubble_outline, 'Assistant', 4),
           _mobileNavItem(Icons.cloud_outlined, 'Weather', 5),
+          _mobileNavItem(Icons.radar, 'Intel', 6),
         ],
       ),
     );

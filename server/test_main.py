@@ -13,6 +13,7 @@ from server.main import (
     QuestionObservation,
     _classify_question,
     _fetch_satellite_positions,
+    _intelligence_snapshot,
     _record_question_intent,
     _request_json,
     _weather_description,
@@ -59,6 +60,8 @@ class SatelliteCatalogTests(unittest.TestCase):
         self.assertEqual(result["catalog_groups"], ["active", "analyst", "stations"])
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["satellites"][0]["norad"], 100001)
+        self.assertGreater(result["satellites"][0]["period_min"], 0)
+        self.assertIn(result["satellites"][0]["orbit_class"], {"LEO", "MEO", "GEO", "HEO"})
         self.assertEqual(
             [call.kwargs["params"]["GROUP"] for call in get.call_args_list],
             ["active", "analyst", "stations"],
@@ -368,6 +371,67 @@ class WeatherApiTests(unittest.TestCase):
 
     def test_weather_code_fallback_is_explicit(self):
         self.assertEqual(_weather_description(999), "Unknown conditions")
+
+
+class PublicIntelligenceTests(unittest.TestCase):
+    def test_partial_provider_failure_does_not_hide_available_observations(self):
+        def provider(url, params=None):
+            if "planetary_k_index_1m" in url:
+                return (
+                    [
+                        ["time_tag", "estimated_kp"],
+                        ["2026-12-09 00:01:00", "3.33"],
+                    ],
+                    None,
+                )
+            if "earthquake.usgs.gov" in url:
+                return (
+                    {
+                        "features": [
+                            {
+                                "id": "test-quake",
+                                "geometry": {"coordinates": [-122.1, 38.2, 4.0]},
+                                "properties": {
+                                    "mag": 2.4,
+                                    "place": "Test region",
+                                    "time": 1796774400000,
+                                },
+                            }
+                        ]
+                    },
+                    None,
+                )
+            if "rtsw_wind_1m" in url:
+                return (
+                    [
+                        {"time_tag": "2026-12-09T12:02:00", "proton_speed": 410},
+                        {"time_tag": "2026-12-09T12:01:00", "proton_speed": 400},
+                    ],
+                    None,
+                )
+            return None, "provider unavailable"
+
+        with (
+            patch("server.main._intelligence_cache", None),
+            patch("server.main._fetch_optional_json", side_effect=provider),
+        ):
+            result = _intelligence_snapshot(38.9, -77.0)
+
+        self.assertEqual(result["space_weather"]["kp_index"], 3.33)
+        self.assertEqual(result["space_weather"]["solar_wind_speed_kms"], 410)
+        self.assertEqual(
+            result["space_weather"]["solar_wind_time"], "2026-12-09T12:02:00"
+        )
+        self.assertEqual(result["earthquakes"][0]["place"], "Test region")
+        self.assertEqual(
+            next(
+                source["status"]
+                for source in result["sources"]
+                if source["key"] == "solar_xray"
+            ),
+            "unavailable",
+        )
+        self.assertIn("Not an emergency", result["limitations"])
 
 
 if __name__ == "__main__":
