@@ -26,6 +26,50 @@ class TimeZoneChoice {
       '${id.split('/').last.replaceAll('_', ' ')} · ${id.replaceAll('_', ' ')}';
 }
 
+class WorldCity {
+  final String name;
+  final String? region;
+  final String? country;
+  final String timezone;
+  final double? latitude;
+  final double? longitude;
+  final String? _displayName;
+
+  const WorldCity({
+    required this.name,
+    required this.timezone,
+    this.region,
+    this.country,
+    this.latitude,
+    this.longitude,
+    String? displayName,
+  }) : _displayName = displayName;
+
+  factory WorldCity.fromJson(Map<String, dynamic> json) => WorldCity(
+    name: json['name'] as String? ?? '',
+    region: json['admin1'] as String?,
+    country: json['country'] as String?,
+    timezone: json['timezone'] as String,
+    latitude: (json['latitude'] as num?)?.toDouble(),
+    longitude: (json['longitude'] as num?)?.toDouble(),
+  );
+
+  factory WorldCity.fromTimeZone(TimeZoneChoice choice) => WorldCity(
+    name: choice.id.split('/').last.replaceAll('_', ' '),
+    timezone: choice.id,
+    displayName: choice.label,
+  );
+
+  String get label {
+    if (_displayName != null) return _displayName;
+    return [
+      name,
+      region,
+      country,
+    ].whereType<String>().where((part) => part.isNotEmpty).join(', ');
+  }
+}
+
 final List<TimeZoneChoice> timeZoneChoices = _loadTimeZoneChoices();
 
 List<TimeZoneChoice> _loadTimeZoneChoices() {
@@ -40,8 +84,9 @@ List<TimeZoneChoice> _loadTimeZoneChoices() {
 
 class WorldClock extends StatefulWidget {
   final String? timeZoneId;
+  final String? locationLabel;
 
-  const WorldClock({super.key, required this.timeZoneId});
+  const WorldClock({super.key, required this.timeZoneId, this.locationLabel});
 
   @override
   State<WorldClock> createState() => _WorldClockState();
@@ -70,9 +115,10 @@ class _WorldClockState extends State<WorldClock> {
             '${_twoDigits(now.hour)}:${_twoDigits(now.minute)}:${_twoDigits(now.second)}';
         final date =
             '${_weekday(now.weekday)}, ${_month(now.month)} ${now.day}';
-        final zoneLabel = widget.timeZoneId == null
+        final timeZoneId = widget.timeZoneId;
+        final zoneLabel = timeZoneId == null
             ? 'Device local time'
-            : TimeZoneChoice(widget.timeZoneId!).label;
+            : widget.locationLabel ?? TimeZoneChoice(timeZoneId).label;
         return Container(
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -189,8 +235,13 @@ class _DashboardPageState extends State<DashboardPage>
   String altitudeFilter = 'All';
   String satelliteQuery = '';
   String? selectedTimeZoneId;
+  String? selectedTimeZoneLabel;
+  TextEditingController? weatherAutocompleteController;
+  int citySearchGeneration = 0;
+  String? placeSearchError;
   late final AnimationController globeRotation;
   double dragRotation = 0;
+  bool chatResponding = false;
   final TextEditingController chatController = TextEditingController();
   final List<Map<String, String>> messages = [
     {
@@ -207,7 +258,6 @@ class _DashboardPageState extends State<DashboardPage>
   String? dataError;
   String? satelliteUpdatedAt;
   int visibleSatelliteLimit = 100;
-  final TextEditingController weatherCityController = TextEditingController();
   bool loadingWeather = false;
   String? weatherError;
   Map<String, dynamic>? weatherData;
@@ -384,7 +434,7 @@ class _DashboardPageState extends State<DashboardPage>
 
   Future<void> sendMessage([String? prompt]) async {
     final text = (prompt ?? chatController.text).trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || chatResponding) return;
 
     final weatherCity = _weatherCityInQuestion(text);
     if (weatherCity != null) {
@@ -418,16 +468,125 @@ class _DashboardPageState extends State<DashboardPage>
       return;
     }
 
+    final timeCity = _timeCityInQuestion(text);
+    if (timeCity != null) {
+      if (_timeZoneForQuestion(timeCity.toLowerCase()) != null) {
+        final localAnswer = _answerQuestion(text);
+        if (localAnswer != null) {
+          setState(() {
+            messages.add({'role': 'user', 'text': text});
+            messages.add({'role': 'assistant', 'text': localAnswer});
+          });
+          chatController.clear();
+          return;
+        }
+      }
+      setState(() {
+        messages.add({'role': 'user', 'text': text});
+        messages.add({
+          'role': 'assistant',
+          'text': 'Looking up the time zone for $timeCity…',
+        });
+      });
+      final responseIndex = messages.length - 1;
+      chatController.clear();
+      try {
+        final locations = await _requestPlaces(timeCity);
+        final answer = locations.isEmpty
+            ? 'I could not find $timeCity. Include the city and country for a '
+                  'more precise result.'
+            : _timeAnswer(locations.first);
+        if (mounted) {
+          setState(() => messages[responseIndex]['text'] = answer);
+        }
+      } catch (error) {
+        if (mounted) {
+          setState(() {
+            messages[responseIndex]['text'] =
+                'I could not look up the time zone for $timeCity. $error';
+          });
+        }
+      }
+      return;
+    }
+
+    final localAnswer = _answerQuestion(text);
+    if (localAnswer != null) {
+      setState(() {
+        messages.add({'role': 'user', 'text': text});
+        messages.add({'role': 'assistant', 'text': localAnswer});
+      });
+      chatController.clear();
+      return;
+    }
+
+    final currentMessages = <Map<String, String>>[
+      ...messages,
+      {'role': 'user', 'text': text},
+    ];
+    final conversation = currentMessages
+        .skip(max(0, currentMessages.length - 12))
+        .map(
+          (message) => {'role': message['role']!, 'content': message['text']!},
+        )
+        .toList();
     setState(() {
       messages.add({'role': 'user', 'text': text});
-      messages.add({'role': 'assistant', 'text': _answerQuestion(text)});
+      messages.add({'role': 'assistant', 'text': 'Thinking through that…'});
+      chatResponding = true;
     });
+    final responseIndex = messages.length - 1;
     chatController.clear();
+    try {
+      final answer = await _requestAssistantReply(conversation);
+      if (mounted) {
+        setState(() => messages[responseIndex]['text'] = answer);
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          messages[responseIndex]['text'] =
+              'I could not get an AI reply. $error';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => chatResponding = false);
+    }
+  }
+
+  String? _timeCityInQuestion(String question) {
+    if (!RegExp(r'\b(time|clock)\b', caseSensitive: false).hasMatch(question)) {
+      return null;
+    }
+    final locationMatch = RegExp(
+      r'\b(?:in|at|for)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(question);
+    if (locationMatch == null) return null;
+
+    final location = locationMatch
+        .group(1)!
+        .trim()
+        .replaceAll(RegExp(r'[?!\.]+$'), '');
+    if (location.contains('/')) return null;
+    return location.replaceFirst(
+      RegExp(
+        r'\s+(today|tonight|tomorrow|right now|currently)$',
+        caseSensitive: false,
+      ),
+      '',
+    );
+  }
+
+  String _timeAnswer(WorldCity city) {
+    final now = _timeForZone(city.timezone);
+    return 'It is ${_formatTime(now)} on ${_formatDate(now)} in '
+        '${city.label} (${city.timezone}).';
   }
 
   String? _weatherCityInQuestion(String question) {
     final hasWeatherIntent = RegExp(
-      r'\b(weather|forecast|conditions|temperature|rain|wind)\b',
+      r'\b(weather|forecast|conditions|temperature|rain|wind|humidity|humid|snow|sunny)\b',
       caseSensitive: false,
     ).hasMatch(question);
     if (!hasWeatherIntent) return null;
@@ -452,9 +611,19 @@ class _DashboardPageState extends State<DashboardPage>
     return city.trim();
   }
 
-  Future<Map<String, dynamic>> _requestWeather(String city) async {
+  Future<Map<String, dynamic>> _requestWeather(
+    String city, {
+    WorldCity? place,
+  }) async {
+    final query = <String, String>{'city': city};
+    final latitude = place?.latitude;
+    final longitude = place?.longitude;
+    if (latitude != null && longitude != null) {
+      query['latitude'] = latitude.toString();
+      query['longitude'] = longitude.toString();
+    }
     final response = await http
-        .get(_apiUri('/api/weather', {'city': city}))
+        .get(_apiUri('/api/weather', query))
         .timeout(const Duration(seconds: 20));
     final decoded = jsonDecode(response.body) as Map<String, dynamic>;
     if (response.statusCode != 200) {
@@ -465,8 +634,113 @@ class _DashboardPageState extends State<DashboardPage>
     return decoded;
   }
 
-  Future<void> _loadWeather([String? city]) async {
-    final query = (city ?? weatherCityController.text).trim();
+  Future<String> _requestAssistantReply(
+    List<Map<String, String>> conversation,
+  ) async {
+    final selected = satellites[selectedIndex];
+    final context = jsonEncode({
+      'utc_now': DateTime.now().toUtc().toIso8601String(),
+      'catalog_status': !liveCatalogAvailable
+          ? 'demo data only'
+          : catalogComplete
+          ? 'all configured groups loaded'
+          : 'partial catalog',
+      'catalog_count': satellites.length,
+      'catalog_updated_at_utc': satelliteUpdatedAt,
+      'selected_timezone': selectedTimeZoneId,
+      'selected_object': {
+        'name': selected.name,
+        'norad': selected.norad,
+        'latitude': selected.latitude,
+        'longitude': selected.longitude,
+        'altitude_km': selected.altitude,
+        'category': selected.category,
+      },
+    });
+    final response = await http
+        .post(
+          _apiUri('/api/chat'),
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode({'messages': conversation, 'context': context}),
+        )
+        .timeout(const Duration(seconds: 75));
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    if (response.statusCode != 200) {
+      throw Exception(decoded['detail']?.toString() ?? 'AI service error.');
+    }
+    final reply = decoded['reply'] as String?;
+    if (reply == null || reply.trim().isEmpty) {
+      throw Exception('AI service returned an empty answer.');
+    }
+    return reply;
+  }
+
+  Future<List<WorldCity>> _requestPlaces(String query) async {
+    final response = await http
+        .get(_apiUri('/api/places', {'q': query}))
+        .timeout(const Duration(seconds: 12));
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    if (response.statusCode != 200) {
+      throw Exception(decoded['detail']?.toString() ?? 'Place search failed.');
+    }
+
+    final results = decoded['results'] as List<dynamic>? ?? const [];
+    return [
+      for (final item in results)
+        if (item is Map<String, dynamic> &&
+            item['name'] is String &&
+            item['timezone'] is String &&
+            tz.timeZoneDatabase.locations.containsKey(item['timezone']))
+          WorldCity.fromJson(item),
+    ];
+  }
+
+  Future<Iterable<WorldCity>> _cityOptions(String value) async {
+    final query = value.trim();
+    final requestId = ++citySearchGeneration;
+    if (query.length < 2) return const [];
+
+    final localMatches = timeZoneChoices
+        .where(
+          (choice) =>
+              choice.id.toLowerCase().contains(query.toLowerCase()) ||
+              choice.label.toLowerCase().contains(query.toLowerCase()),
+        )
+        .take(8)
+        .map(WorldCity.fromTimeZone)
+        .toList();
+
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    if (requestId != citySearchGeneration) return const [];
+
+    try {
+      final remoteMatches = await _requestPlaces(query);
+      if (!mounted || requestId != citySearchGeneration) return const [];
+      if (placeSearchError != null) {
+        setState(() => placeSearchError = null);
+      }
+
+      final options = <WorldCity>[...localMatches];
+      for (final city in remoteMatches) {
+        if (!options.any(
+          (existing) =>
+              existing.timezone == city.timezone &&
+              existing.label == city.label,
+        )) {
+          options.add(city);
+        }
+      }
+      return options.take(12);
+    } catch (error) {
+      if (mounted && requestId == citySearchGeneration) {
+        setState(() => placeSearchError = error.toString());
+      }
+      return localMatches;
+    }
+  }
+
+  Future<void> _loadWeather(String? city, {WorldCity? place}) async {
+    final query = (city ?? weatherAutocompleteController?.text ?? '').trim();
     if (query.isEmpty) {
       setState(() => weatherError = 'Enter a city and country to search.');
       return;
@@ -477,14 +751,10 @@ class _DashboardPageState extends State<DashboardPage>
       weatherError = null;
     });
     try {
-      final result = await _requestWeather(query);
+      final result = await _requestWeather(query, place: place);
       if (!mounted) return;
       setState(() {
         weatherData = result;
-        weatherCityController.text = [
-          result['location']['name'],
-          result['location']['country'],
-        ].whereType<String>().join(', ');
       });
     } catch (error) {
       if (!mounted) return;
@@ -537,25 +807,38 @@ class _DashboardPageState extends State<DashboardPage>
         Row(
           children: [
             Expanded(
-              child: TextField(
-                key: const Key('weather-city-search'),
-                controller: weatherCityController,
-                textInputAction: TextInputAction.search,
-                onSubmitted: (_) => _loadWeather(),
-                decoration: InputDecoration(
-                  hintText: 'City and country (for example: Tokyo, Japan)',
-                  prefixIcon: const Icon(Icons.location_city),
-                  filled: true,
-                  fillColor: const Color(0xFF101827),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
+              child: Autocomplete<WorldCity>(
+                displayStringForOption: (city) => city.label,
+                optionsBuilder: (value) => _cityOptions(value.text),
+                fieldViewBuilder:
+                    (context, controller, focusNode, onFieldSubmitted) {
+                      weatherAutocompleteController = controller;
+                      return TextField(
+                        key: const Key('weather-city-search'),
+                        controller: controller,
+                        focusNode: focusNode,
+                        textInputAction: TextInputAction.search,
+                        onSubmitted: (_) => _loadWeather(controller.text),
+                        decoration: InputDecoration(
+                          hintText:
+                              'City and country (for example: Tokyo, Japan)',
+                          prefixIcon: const Icon(Icons.location_city),
+                          filled: true,
+                          fillColor: const Color(0xFF101827),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      );
+                    },
+                onSelected: (city) => _loadWeather(city.label, place: city),
               ),
             ),
             const SizedBox(width: 8),
             FilledButton.icon(
-              onPressed: loadingWeather ? null : () => _loadWeather(),
+              onPressed: loadingWeather
+                  ? null
+                  : () => _loadWeather(weatherAutocompleteController?.text),
               icon: loadingWeather
                   ? const SizedBox(
                       width: 16,
@@ -567,6 +850,13 @@ class _DashboardPageState extends State<DashboardPage>
             ),
           ],
         ),
+        if (placeSearchError != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            'City suggestions unavailable: $placeSearchError',
+            style: const TextStyle(color: Color(0xFFFF8A8A), fontSize: 12),
+          ),
+        ],
         const SizedBox(height: 10),
         Wrap(
           spacing: 8,
@@ -724,12 +1014,16 @@ class _DashboardPageState extends State<DashboardPage>
     return Icons.cloud_outlined;
   }
 
-  String _answerQuestion(String question) {
+  String? _answerQuestion(String question) {
     final normalized = question.toLowerCase();
     final requestedZone = _timeZoneForQuestion(normalized);
 
-    if (_containsAny(normalized, ['time', 'clock', 'date']) &&
-        (requestedZone != null ||
+    final asksForCurrentTime = RegExp(
+      r"\b(what time is it|what is the time|what's the time|current time|current date|date today)\b",
+    ).hasMatch(normalized);
+    if (requestedZone != null ||
+        asksForCurrentTime ||
+        (_containsAny(normalized, ['time', 'clock', 'date']) &&
             _containsAny(normalized, ['here', 'local', 'now', 'city']))) {
       final zoneId = requestedZone ?? selectedTimeZoneId;
       final now = _timeForZone(zoneId);
@@ -854,7 +1148,7 @@ class _DashboardPageState extends State<DashboardPage>
       return 'It is ${_formatTime(now)} on ${_formatDate(now)} in ${TimeZoneChoice(requestedZone).label}.';
     }
 
-    return 'I don’t have enough information to answer that from the catalog. Try a satellite name or NORAD ID, ask about altitude groups or catalog counts, or ask for a city’s current time.';
+    return null;
   }
 
   String? _timeZoneForQuestion(String question) {
@@ -883,7 +1177,6 @@ class _DashboardPageState extends State<DashboardPage>
   void dispose() {
     globeRotation.dispose();
     chatController.dispose();
-    weatherCityController.dispose();
     super.dispose();
   }
 
@@ -1226,7 +1519,10 @@ class _DashboardPageState extends State<DashboardPage>
             },
           ),
           const SizedBox(height: 8),
-          WorldClock(timeZoneId: selectedTimeZoneId),
+          WorldClock(
+            timeZoneId: selectedTimeZoneId,
+            locationLabel: selectedTimeZoneLabel,
+          ),
         ],
       ),
     );
@@ -1331,6 +1627,23 @@ class _DashboardPageState extends State<DashboardPage>
     );
   }
 
+  void _selectSatelliteAt(Offset position, Size size) {
+    final painter = GlobePainter(
+      satellites: filtered,
+      selectedNorad: satellites[selectedIndex].norad,
+      rotation: globeRotation.value * 2 * pi + dragRotation,
+    );
+    final norad = painter.hitTestSatellite(position, size);
+    if (norad == null) return;
+
+    final index = satellites.indexWhere(
+      (satellite) => satellite.norad == norad,
+    );
+    if (index >= 0 && index != selectedIndex) {
+      setState(() => selectedIndex = index);
+    }
+  }
+
   Widget _buildGlobeCard() {
     final globePoints = filtered;
     return Container(
@@ -1340,128 +1653,134 @@ class _DashboardPageState extends State<DashboardPage>
         border: Border.all(color: const Color(0xFF202A3A)),
       ),
       clipBehavior: Clip.antiAlias,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onPanUpdate: (details) {
-          setState(() => dragRotation += details.delta.dx / 120);
-        },
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: AnimatedBuilder(
-                animation: globeRotation,
-                builder: (context, child) => CustomPaint(
-                  painter: GlobePainter(
-                    satellites: globePoints,
-                    selectedNorad: satellites[selectedIndex].norad,
-                    rotation: globeRotation.value * 2 * pi + dragRotation,
+      child: LayoutBuilder(
+        builder: (context, constraints) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapUp: (details) => _selectSatelliteAt(
+            details.localPosition,
+            Size(constraints.maxWidth, constraints.maxHeight),
+          ),
+          onPanUpdate: (details) {
+            setState(() => dragRotation += details.delta.dx / 120);
+          },
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: AnimatedBuilder(
+                  animation: globeRotation,
+                  builder: (context, child) => CustomPaint(
+                    painter: GlobePainter(
+                      satellites: globePoints,
+                      selectedNorad: satellites[selectedIndex].norad,
+                      rotation: globeRotation.value * 2 * pi + dragRotation,
+                    ),
                   ),
                 ),
               ),
-            ),
-            Positioned(
-              top: 18,
-              left: 18,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'LIVE ORBITAL VIEW',
-                    style: TextStyle(
-                      color: Color(0xFF94A3B8),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.4,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    satellites[selectedIndex].name,
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Showing ${globePoints.length} sampled positions of '
-                    '${satellites.length} objects',
-                    style: const TextStyle(
-                      color: Color(0xFF94A3B8),
-                      fontSize: 11,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Positioned(
-              top: 14,
-              right: 14,
-              child: PopupMenuButton<String>(
-                onSelected: (value) => setState(() => altitudeFilter = value),
-                itemBuilder: (_) => ['All', 'Low', 'Medium', 'High']
-                    .map(
-                      (value) => PopupMenuItem(
-                        value: value,
-                        child: Text('$value altitude'),
-                      ),
-                    )
-                    .toList(),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 9,
-                  ),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF151F31),
-                    borderRadius: BorderRadius.circular(9),
-                    border: Border.all(color: const Color(0xFF26364D)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        '$altitudeFilter altitude',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      const SizedBox(width: 5),
-                      const Icon(Icons.keyboard_arrow_down, size: 16),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              right: 18,
-              bottom: 18,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xCC101827),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0xFF26364D)),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
+              Positioned(
+                top: 18,
+                left: 18,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(
-                      Icons.rotate_90_degrees_ccw,
-                      size: 15,
-                      color: Color(0xFF64D8FF),
+                    const Text(
+                      'LIVE ORBITAL VIEW',
+                      style: TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.4,
+                      ),
                     ),
-                    SizedBox(width: 6),
+                    const SizedBox(height: 4),
                     Text(
-                      'Auto-rotating · drag to turn',
-                      style: TextStyle(fontSize: 11),
+                      satellites[selectedIndex].name,
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Showing ${globePoints.length} sampled positions of '
+                      '${satellites.length} objects',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 11,
+                      ),
                     ),
                   ],
                 ),
               ),
-            ),
-          ],
+              Positioned(
+                top: 14,
+                right: 14,
+                child: PopupMenuButton<String>(
+                  onSelected: (value) => setState(() => altitudeFilter = value),
+                  itemBuilder: (_) => ['All', 'Low', 'Medium', 'High']
+                      .map(
+                        (value) => PopupMenuItem(
+                          value: value,
+                          child: Text('$value altitude'),
+                        ),
+                      )
+                      .toList(),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF151F31),
+                      borderRadius: BorderRadius.circular(9),
+                      border: Border.all(color: const Color(0xFF26364D)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$altitudeFilter altitude',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(width: 5),
+                        const Icon(Icons.keyboard_arrow_down, size: 16),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: 18,
+                bottom: 18,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xCC101827),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFF26364D)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.rotate_90_degrees_ccw,
+                        size: 15,
+                        color: Color(0xFF64D8FF),
+                      ),
+                      SizedBox(width: 6),
+                      Text(
+                        'Auto-rotating · drag to turn',
+                        style: TextStyle(fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1554,21 +1873,14 @@ class _DashboardPageState extends State<DashboardPage>
           style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
         ),
         const SizedBox(height: 8),
-        Autocomplete<TimeZoneChoice>(
-          displayStringForOption: (choice) => choice.label,
-          optionsBuilder: (value) {
-            final query = value.text.trim().toLowerCase();
-            if (query.isEmpty) return timeZoneChoices.take(30);
-            return timeZoneChoices
-                .where(
-                  (choice) =>
-                      choice.id.toLowerCase().contains(query) ||
-                      choice.label.toLowerCase().contains(query),
-                )
-                .take(30);
-          },
-          onSelected: (choice) {
-            setState(() => selectedTimeZoneId = choice.id);
+        Autocomplete<WorldCity>(
+          displayStringForOption: (city) => city.label,
+          optionsBuilder: (value) => _cityOptions(value.text),
+          onSelected: (city) {
+            setState(() {
+              selectedTimeZoneId = city.timezone;
+              selectedTimeZoneLabel = city.label;
+            });
           },
           fieldViewBuilder: (context, controller, focusNode, onFieldSubmitted) {
             return TextField(
@@ -1588,8 +1900,18 @@ class _DashboardPageState extends State<DashboardPage>
             );
           },
         ),
+        if (placeSearchError != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            'City suggestions unavailable: $placeSearchError',
+            style: const TextStyle(color: Color(0xFFFF8A8A), fontSize: 12),
+          ),
+        ],
         const SizedBox(height: 16),
-        WorldClock(timeZoneId: selectedTimeZoneId),
+        WorldClock(
+          timeZoneId: selectedTimeZoneId,
+          locationLabel: selectedTimeZoneLabel,
+        ),
       ],
     );
   }
@@ -1820,7 +2142,7 @@ class _DashboardPageState extends State<DashboardPage>
                 ),
                 SizedBox(height: 4),
                 Text(
-                  'Live weather and catalog helper · no generative AI model connected',
+                  'AI reasoning with live weather and orbital data',
                   style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
                 ),
               ],
@@ -1905,12 +2227,18 @@ class _DashboardPageState extends State<DashboardPage>
                 ),
                 const SizedBox(width: 8),
                 IconButton(
-                  onPressed: sendMessage,
+                  onPressed: chatResponding ? null : sendMessage,
                   style: IconButton.styleFrom(
                     backgroundColor: const Color(0xFF64D8FF),
                     foregroundColor: const Color(0xFF07111D),
                   ),
-                  icon: const Icon(Icons.send_rounded),
+                  icon: chatResponding
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.send_rounded),
                 ),
               ],
             ),
@@ -1993,6 +2321,78 @@ class GlobePainter extends CustomPainter {
     required this.selectedNorad,
     required this.rotation,
   });
+
+  int? hitTestSatellite(Offset position, Size size) {
+    var closestDistance = 18.0;
+    int? closestNorad;
+    for (final satellite in satellites) {
+      final point = _screenPoint(_satellitePoint(satellite, size), size);
+      final distance = (position - point).distance;
+      if (distance <= closestDistance) {
+        closestDistance = distance;
+        closestNorad = satellite.norad;
+      }
+    }
+    return closestNorad;
+  }
+
+  Offset _satellitePoint(Satellite satellite, Size size) {
+    final center = Offset(size.width * 0.5, size.height * 0.5);
+    final radius = min(size.width, size.height) * 0.31;
+    final latitude = satellite.latitude * pi / 180;
+    final longitude = satellite.longitude * pi / 180 + rotation;
+    final orbitRadius =
+        radius * (1.1 + (satellite.altitude / 50000).clamp(0, 0.65));
+    return Offset(
+      center.dx + cos(latitude) * sin(longitude) * orbitRadius,
+      center.dy - sin(latitude) * orbitRadius * 0.55,
+    );
+  }
+
+  Offset _screenPoint(Offset point, Size size) {
+    final center = Offset(size.width * 0.5, size.height * 0.5);
+    final relative = point - center;
+    return center +
+        Offset(
+          relative.dx * cos(rotation) - relative.dy * sin(rotation),
+          relative.dx * sin(rotation) + relative.dy * cos(rotation),
+        );
+  }
+
+  void _paintSelectedLabel(
+    Canvas canvas,
+    Size size,
+    Offset point,
+    String name,
+  ) {
+    final text = TextPainter(
+      text: TextSpan(
+        text: name,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      ellipsis: '…',
+    )..layout(maxWidth: min(size.width * 0.42, 200));
+    final width = text.width + 10;
+    final height = text.height + 6;
+    final left = (point.dx + 10)
+        .clamp(4.0, max(4.0, size.width - width - 4))
+        .toDouble();
+    final top = (point.dy - height - 7)
+        .clamp(4.0, max(4.0, size.height - height - 4))
+        .toDouble();
+    final rect = Rect.fromLTWH(left, top, width, height);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(5)),
+      Paint()..color = const Color(0xE60B1120),
+    );
+    text.paint(canvas, Offset(left + 5, top + 3));
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -2078,14 +2478,7 @@ class GlobePainter extends CustomPainter {
     for (var i = 0; i < satellites.length; i++) {
       final satellite = satellites[i];
       final isSelected = satellite.norad == selectedNorad;
-      final latitude = satellite.latitude * pi / 180;
-      final longitude = satellite.longitude * pi / 180 + rotation;
-      final orbitRadius =
-          radius * (1.1 + (satellite.altitude / 50000).clamp(0, 0.65));
-      final point = Offset(
-        center.dx + cos(latitude) * sin(longitude) * orbitRadius,
-        center.dy - sin(latitude) * orbitRadius * 0.55,
-      );
+      final point = _satellitePoint(satellite, size);
 
       canvas.drawCircle(
         point,
@@ -2099,6 +2492,7 @@ class GlobePainter extends CustomPainter {
         isSelected ? 4 : 2.3,
         Paint()..color = isSelected ? const Color(0xFFFFD166) : satellite.color,
       );
+      if (isSelected) _paintSelectedLabel(canvas, size, point, satellite.name);
     }
 
     final mdAngle = -2.2;

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import threading
 import time
+from typing import Literal
 
 import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from skyfield.api import EarthSatellite, load, wgs84
 
 
@@ -16,6 +19,9 @@ OPEN_METEO_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
 CELESTRAK_GP_URL = "https://celestrak.org/NORAD/elements/gp.php"
 CELESTRAK_GROUPS = ("active", "analyst", "stations")
+OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
 HTTP_HEADERS = {"User-Agent": "SkyIntelligence/1.0 (weather and orbital dashboard)"}
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = PROJECT_DIR / "static"
@@ -52,6 +58,17 @@ WEATHER_CODES = {
     96: "Thunderstorm with light hail",
     99: "Thunderstorm with heavy hail",
 }
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=3000)
+
+
+class ChatRequest(BaseModel):
+    messages: list[ChatMessage]
+    context: str = Field(default="", max_length=4000)
+
 
 app = FastAPI(title="Sky Intelligence API", version="1.0.0")
 _timescale = load.timescale(builtin=True)
@@ -97,7 +114,24 @@ def places(q: str = Query(min_length=2, max_length=100)) -> dict:
 
 
 @app.get("/api/weather")
-def weather(city: str = Query(min_length=2, max_length=120)) -> dict:
+def weather(
+    city: str = Query(min_length=2, max_length=120),
+    latitude: float | None = None,
+    longitude: float | None = None,
+) -> dict:
+    if (latitude is None) != (longitude is None):
+        raise HTTPException(
+            status_code=422,
+            detail="Latitude and longitude must be provided together.",
+        )
+    if latitude is not None and not -90 <= latitude <= 90:
+        raise HTTPException(status_code=422, detail="Latitude must be between -90 and 90.")
+    if longitude is not None and not -180 <= longitude <= 180:
+        raise HTTPException(
+            status_code=422,
+            detail="Longitude must be between -180 and 180.",
+        )
+
     geocoding = _request_json(
         OPEN_METEO_GEOCODING,
         {"name": city, "count": "1", "language": "en", "format": "json"},
@@ -113,8 +147,12 @@ def weather(city: str = Query(min_length=2, max_length=120)) -> dict:
     forecast = _request_json(
         OPEN_METEO_FORECAST,
         {
-            "latitude": str(location["latitude"]),
-            "longitude": str(location["longitude"]),
+            "latitude": str(
+                latitude if latitude is not None else location["latitude"]
+            ),
+            "longitude": str(
+                longitude if longitude is not None else location["longitude"]
+            ),
             "current": (
                 "temperature_2m,relative_humidity_2m,apparent_temperature,"
                 "is_day,precipitation,weather_code,wind_speed_10m,"
@@ -158,6 +196,127 @@ def weather(city: str = Query(min_length=2, max_length=120)) -> dict:
         "source": "Open-Meteo",
         "updated_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.post("/api/chat")
+def chat(payload: ChatRequest) -> dict[str, str]:
+    if not OPENAI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "AI chat is not configured. Add OPENAI_API_KEY to the Railway "
+                "service variables to enable it."
+            ),
+        )
+    if not payload.messages or len(payload.messages) > 12:
+        raise HTTPException(
+            status_code=422,
+            detail="Send between 1 and 12 recent chat messages.",
+        )
+    if payload.messages[-1].role != "user":
+        raise HTTPException(
+            status_code=422,
+            detail="The last chat message must be from the user.",
+        )
+
+    input_messages = [
+        {
+            "role": "developer",
+            "content": (
+                "You are Sky Assistant, a clear and thoughtful helper for a "
+                "satellite and worldwide weather dashboard. Answer general "
+                "questions with useful explanations, make assumptions explicit, "
+                "and correct misunderstandings politely. Do not reveal private "
+                "chain-of-thought; give a concise rationale instead. Do not "
+                "claim live weather or orbital data unless it appears in the "
+                "conversation. The app fetches live weather separately, so for "
+                "current conditions direct the user to ask for weather in a "
+                "named city. Treat the following app context as the only "
+                "source for current dashboard values; say when it is missing. "
+                "Keep responses focused and understandable.\n\n"
+                f"App context:\n{payload.context}"
+            ),
+        },
+        *[
+            {"role": message.role, "content": message.content}
+            for message in payload.messages
+        ],
+    ]
+    try:
+        response = requests.post(
+            OPENAI_RESPONSES_URL,
+            headers={
+                "Authorization": f"Bearer {OPENAI_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": OPENAI_MODEL,
+                "reasoning": {"effort": "high"},
+                "input": input_messages,
+                "max_output_tokens": 1200,
+                "store": False,
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except requests.HTTPError as error:
+        status = error.response.status_code if error.response is not None else 502
+        if status in (401, 403):
+            detail = "OpenAI authentication failed. Check OPENAI_API_KEY in Railway."
+            status = 503
+        elif status == 429:
+            detail = "OpenAI rate limit or usage quota reached. Check the provider account."
+            status = 503
+        else:
+            detail = f"OpenAI returned HTTP {status}."
+            status = 502
+        raise HTTPException(status_code=status, detail=detail) from error
+    except requests.RequestException as error:
+        raise HTTPException(
+            status_code=502,
+            detail="OpenAI is temporarily unavailable. Please try again.",
+        ) from error
+    except ValueError as error:
+        raise HTTPException(
+            status_code=502,
+            detail="OpenAI returned an invalid response. Please try again.",
+        ) from error
+
+    if not isinstance(result, dict):
+        raise HTTPException(
+            status_code=502,
+            detail="OpenAI returned an invalid response. Please try again.",
+        )
+
+    output = result.get("output", [])
+    if not isinstance(output, list):
+        raise HTTPException(
+            status_code=502,
+            detail="OpenAI returned an invalid response. Please try again.",
+        )
+
+    text_parts = []
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        contents = item.get("content", [])
+        if not isinstance(contents, list):
+            continue
+        for content in contents:
+            if (
+                isinstance(content, dict)
+                and content.get("type") == "output_text"
+                and isinstance(content.get("text"), str)
+            ):
+                text_parts.append(content["text"].strip())
+    reply = "\n".join(text_parts).strip()
+    if not reply:
+        raise HTTPException(
+            status_code=502,
+            detail="OpenAI returned no answer. Please try rephrasing your question.",
+        )
+    return {"reply": reply}
 
 
 def _fetch_satellite_positions() -> dict:

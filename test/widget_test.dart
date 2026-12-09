@@ -35,7 +35,7 @@ void main() {
     expect(find.text('World clock'), findsNWidgets(2));
     final citySearch = find.byKey(const Key('world-timezone-search'));
     await tester.enterText(citySearch, 'Tokyo');
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(find.text('Tokyo · Asia/Tokyo'));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.textContaining('Tokyo'), findsWidgets);
@@ -111,5 +111,32 @@ void main() {
     await tester.tap(find.byIcon(Icons.send_rounded));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.textContaining('The loaded catalog has'), findsOneWidget);
+  });
+
+  test('globe hit testing selects a dot and ignores distant taps', () {
+    const satellite = Satellite(
+      name: 'TEST SATELLITE',
+      norad: 12345,
+      latitude: 0,
+      longitude: 0,
+      altitude: 400,
+      speed: 27000,
+      category: 'Low',
+      color: Color(0xFF39D2F8),
+    );
+    final painter = GlobePainter(
+      satellites: const [satellite],
+      selectedNorad: satellite.norad,
+      rotation: 0,
+    );
+
+    expect(
+      painter.hitTestSatellite(const Offset(200, 200), const Size(400, 400)),
+      satellite.norad,
+    );
+    expect(
+      painter.hitTestSatellite(const Offset(0, 0), const Size(400, 400)),
+      isNull,
+    );
   });
 }
