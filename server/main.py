@@ -14,9 +14,12 @@ from skyfield.api import EarthSatellite, load, wgs84
 
 OPEN_METEO_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
-CELESTRAK_TLE = (
+CELESTRAK_TLE_URLS = (
     "https://celestrak.org/NORAD/elements/gp.php"
-    "?GROUP=stations&FORMAT=tle"
+    "?GROUP=stations&FORMAT=tle",
+    "https://celestrak.org/NORAD/elements/stations.txt",
+    "https://www.celestrak.com/NORAD/elements/gp.php"
+    "?GROUP=stations&FORMAT=tle",
 )
 HTTP_HEADERS = {"User-Agent": "SkyIntelligence/1.0 (weather and orbital dashboard)"}
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -163,16 +166,25 @@ def weather(city: str = Query(min_length=2, max_length=120)) -> dict:
 
 
 def _fetch_satellite_positions() -> dict:
-    try:
-        response = requests.get(CELESTRAK_TLE, headers=HTTP_HEADERS, timeout=25)
-        response.raise_for_status()
-    except requests.RequestException as error:
+    response_text = ""
+    last_error: requests.RequestException | None = None
+    for url in CELESTRAK_TLE_URLS:
+        try:
+            response = requests.get(url, headers=HTTP_HEADERS, timeout=25)
+            response.raise_for_status()
+            if response.text.strip():
+                response_text = response.text
+                break
+        except requests.RequestException as error:
+            last_error = error
+
+    if not response_text:
         raise HTTPException(
             status_code=502,
             detail="CelesTrak's live orbital catalog is temporarily unavailable.",
-        ) from error
+        ) from last_error
 
-    lines = response.text.splitlines()
+    lines = response_text.splitlines()
     now = _timescale.now()
     satellites: dict[int, EarthSatellite] = {}
 
